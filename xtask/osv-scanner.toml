@@ -1,0 +1,13 @@
+# osv-scanner exceptions for xtask/Cargo.lock only: osv-scanner applies an osv-scanner.toml to
+# the lockfiles in its own directory and never to child or sibling directories.
+# Time-boxed: an entry stops applying on its effectiveUntil date and the scan fails again.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0649"
+effectiveUntil = 2026-12-15
+reason = "serde_json RawValue from Map: needs the raw_value feature, which xtask does not enable (serde_json = \"1\", default features; xtask is its only dependent). Fixed in 1.0.157, adopted when its 7-day soak clears 2026-12-14T03:08Z."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0650"
+effectiveUntil = 2026-12-15
+reason = "serde_json Value stack overflow through the RawValue token: serde_json handles that token only under the raw_value feature, which xtask does not enable (serde_json = \"1\", default features; xtask is its only dependent). Fixed in 1.0.157, adopted when its 7-day soak clears 2026-12-14T03:08Z."
