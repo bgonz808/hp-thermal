@@ -60,6 +60,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install the pinned toolchain (manifest-digest verified)
+        uses: ./.github/actions/install-toolchain
+
       - name: Build the ack oracle (xtask — the gate's own matching code, #278)
         shell: bash
         run: cargo build --release --locked --manifest-path xtask/Cargo.toml
@@ -301,14 +304,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the PINNED toolchain (the one under evaluation)
-        shell: bash
-        run: |
-          set -euo pipefail
-          chan=$(grep -m1 '^channel' app/rust-toolchain.toml | cut -d'"' -f2)
-          [ -n "$chan" ] || { echo "::error::no channel in app/rust-toolchain.toml"; exit 1; }
-          echo "evaluating channel: $chan"
-          rustup toolchain install "$chan" --profile minimal
+      - name: Install the PINNED toolchain (the one under evaluation; manifest-digest verified)
+        uses: ./.github/actions/install-toolchain
 
       - name: Fetch advisories (fail-closed on transport OR emptiness)
         shell: bash
@@ -472,6 +469,9 @@ jobs:
 
       - name: Verify MSVC toolchain authenticity (before anything compiles)
         uses: ./.github/actions/verify-msvc
+
+      - name: Install the pinned toolchain (manifest-digest verified)
+        uses: ./.github/actions/install-toolchain
 
       - name: Fetch prior-blessed auditor (digest + attestation verified)
         id: auditor
