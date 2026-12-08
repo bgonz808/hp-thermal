@@ -28,6 +28,12 @@
 //! WHAT IT IS NOT. This identifies the toolchain whose STD was linked. rustc and std ship
 //! together, so in practice that is the compiler -- but std is what leaves the trace, and
 //! saying otherwise would overstate it.
+//!
+//! SCOPE. The release exe carries neither fingerprint: `panic = "immediate-abort"`,
+//! `opt-level = "z"`, fat LTO and `trim-paths = "all"` leave no std path in it (measured on
+//! v0.3.2-rc.3, #337), so this check returns NO FINGERPRINT for the app and refuses to attribute
+//! it. The app's build provenance is its Sigstore build attestation, which the release workflow
+//! checks with `gh attestation verify`. This check is for the build tools.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -146,15 +152,31 @@ pub fn classify(
     Verdict::NoFingerprint
 }
 
-/// The expected hash comes from the compiler that is ACTIVE, which #320's preflight has already
-/// asserted is the pinned channel. Deriving it rather than recording it keeps one declaration:
-/// a hash written down by hand is a hash that can drift.
-fn active_rustc_commit() -> Result<String, String> {
-    let out = Command::new("rustc")
-        .arg("-vV")
+/// The expected hash comes from the DECLARED channel's own rustc, `rustup run <channel> rustc -vV`,
+/// never from the ambient `rustc` (#337): outside a directory with a rust-toolchain.toml, a bare
+/// `rustc` is whatever rustup defaults to, so a local run compared against the wrong compiler
+/// while CI was right only because #320 exported RUSTUP_TOOLCHAIN. Deriving it rather than
+/// recording it keeps one declaration: a hash written down by hand is a hash that can drift.
+/// Never installs (`rustup run` installs only with `--install`; auto-install is switched off
+/// too): a channel that is not installed refuses.
+fn pinned_rustc_commit(channel: &str) -> Result<String, String> {
+    let out = Command::new("rustup")
+        .args(["run", channel, "rustc", "-vV"])
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .output()
-        .map_err(|e| format!("cannot run rustc: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
+        .map_err(|e| format!("cannot run rustup: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "rustup run {channel} rustc -vV failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    commit_from_vv(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The `commit-hash:` line of `rustc -vV`.
+fn commit_from_vv(text: &str) -> Result<String, String> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("commit-hash:") {
             let h = rest.trim();
@@ -203,24 +225,25 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("verify-toolchain-provenance: no binaries given");
         return 2;
     }
-    let commit = match expect_commit {
-        Some(e) if is_commit(e.as_bytes()) => e,
-        Some(e) => {
-            eprintln!("verify-toolchain-provenance: --expect-commit {e:?} is not a 40-hex commit");
-            return 2;
-        }
-        None => match active_rustc_commit() {
-            Ok(e) => e,
+    // The channel first: the expected commit is derived from it, so the two cannot disagree.
+    let channel = match expect_channel {
+        Some(c) => c,
+        None => match declared_channel() {
+            Ok(c) => c,
             Err(e) => {
                 eprintln!("verify-toolchain-provenance: {e}");
                 return 2;
             }
         },
     };
-    let channel = match expect_channel {
-        Some(c) => c,
-        None => match declared_channel() {
-            Ok(c) => c,
+    let commit = match expect_commit {
+        Some(e) if is_commit(e.as_bytes()) => e,
+        Some(e) => {
+            eprintln!("verify-toolchain-provenance: --expect-commit {e:?} is not a 40-hex commit");
+            return 2;
+        }
+        None => match pinned_rustc_commit(&channel) {
+            Ok(e) => e,
             Err(e) => {
                 eprintln!("verify-toolchain-provenance: {e}");
                 return 2;
@@ -274,6 +297,41 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
     const PIN: &str = "6f72b5dd5f82226a2773d40efea7bab941892a73";
+
+    #[test]
+    fn the_expected_commit_is_read_from_rustc_vv() {
+        let vv = format!(
+            "rustc 1.101.0-nightly (6f72b5dd5 2026-10-08)
+binary: rustc
+commit-hash: {PIN}
+host: x86_64-pc-windows-msvc
+"
+        );
+        assert_eq!(commit_from_vv(&vv), Ok(PIN.to_string()));
+        assert!(
+            commit_from_vv(
+                "commit-hash: unknown
+"
+            )
+            .is_err(),
+            "a non-hash refuses"
+        );
+        assert!(
+            commit_from_vv(
+                "rustc 1.0.0
+"
+            )
+            .is_err(),
+            "no commit-hash line refuses"
+        );
+    }
+
+    #[test]
+    fn a_channel_that_is_not_installed_refuses() {
+        // #337: the commit comes from the declared channel, never the ambient rustc, and a
+        // channel that is not installed is a refusal, not an install.
+        assert!(pinned_rustc_commit("nightly-1999-01-01").is_err());
+    }
     const STABLE: &str = "8bab26f4f68e0e26f0bb7960be334d5b520ea452";
     const CHAN: &str = "nightly-2026-07-23";
     const DIR: &str = "nightly-2026-07-23-x86_64-pc-windows-msvc";
