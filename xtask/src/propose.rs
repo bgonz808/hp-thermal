@@ -10,7 +10,9 @@
 //! WHAT THIS DOES. For every tool in TOOLS.lock: audit the lock the blessed binary is built from
 //! (frozen lock or upstream's, #255 §5); for each advisory instance whose RustSec entry names a
 //! `patched` range, pick the LOWEST soaked, non-yanked version newer than the resident one that
-//! satisfies every patched range for that package; run the existing `xtask freeze` with those
+//! satisfies every patched range for that package, and for each YANKED version (read from the
+//! crates.io index, yanked.rs) the lowest soaked, non-yanked version in its compatible series;
+//! run the existing `xtask freeze` with those
 //! directives, `--require-improvement`, atop the frozen lock and the tool's patches; then
 //! soak/yank-check every TRANSITIVE package the resolver moved along (seen in #404: libc,
 //! linux-raw-sys) and list each with its age; a failure drops the proposal. freeze itself
@@ -101,6 +103,20 @@ pub fn fixable(audit: &Value) -> Vec<Fixable> {
         }
     }
     out
+}
+
+/// The fix range for a YANKED version, which names no patched range of its own: any newer
+/// version in the same semver-compatible series (cargo's caret rule), written in the clause
+/// syntax `range_contains` reads. `None` for 0.0.x, where no newer version is compatible.
+pub fn compatible_series(version: &str) -> Option<String> {
+    let core = version.split(['-', '+']).next()?;
+    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
+    let (major, minor, _patch) = (it.next()??, it.next()??, it.next()??);
+    match (major, minor) {
+        (0, 0) => None,
+        (0, m) => Some(format!(">{core}, <0.{}.0", m + 1)),
+        (n, _) => Some(format!(">{core}, <{}.0.0", n + 1)),
+    }
 }
 
 /// Does `version` satisfy at least one of the alternative requirements?
@@ -199,9 +215,21 @@ struct Proposal {
     tool: String,
     directives: Vec<String>,
     fixes: Vec<String>,
+    /// Packages with a known problem and no proposable fix yet (not soaked, unreadable range),
+    /// reported beside the proposal rather than dropped because another directive went ahead.
+    pending: Vec<String>,
     moved: Vec<(String, String, i64)>,
     lock: String,
     freeze_report: String,
+}
+
+/// A refusal reason with the tool's pending notes appended, so they are not lost with it.
+fn with_pending(reason: String, pending: &[String]) -> String {
+    if pending.is_empty() {
+        reason
+    } else {
+        format!("{reason}\n  pending: {}", pending.join("; "))
+    }
 }
 
 #[derive(Debug)]
@@ -283,6 +311,8 @@ pub fn run(args: &[String]) -> i32 {
     let mut proposals: Vec<Proposal> = Vec::new();
     let mut refusals: Vec<Refusal> = Vec::new();
     let mut seen = BTreeSet::new();
+    // Yanked versions from the crates.io index itself (yanked.rs), one cache for the run.
+    let mut index = crate::yanked::Index::default();
 
     for p in &pins {
         // One lock per tool: a second target shares it.
@@ -322,15 +352,6 @@ pub fn run(args: &[String]) -> i32 {
                 .to_string();
         }
         let fx = fixable(&audit);
-        if fx.is_empty() {
-            refusals.push(Refusal {
-                tool: p.name.clone(),
-                reason: format!(
-                    "nothing fixable: no instance with a RustSec patched range (lock: {lock_src})"
-                ),
-            });
-            continue;
-        }
         // Group by resident (package, version): one directive per group, every advisory on it.
         let mut groups: Groups = BTreeMap::new();
         for f in &fx {
@@ -340,9 +361,73 @@ pub fn run(args: &[String]) -> i32 {
             g.0.push(f.patched.clone());
             g.1.push(f.inst.id.clone());
         }
+        // Yanked versions, read from the crates.io index rather than this audit's report (see
+        // yanked.rs). A yank names no patched range, so its fix is the lowest soaked, non-yanked
+        // version in the same compatible series. A yanked version that already has an advisory
+        // fix rides on that directive and adds no constraint of its own.
+        let lock_text = match std::fs::read_to_string(&lock) {
+            Ok(t) => t,
+            Err(e) => {
+                refusals.push(Refusal {
+                    tool: p.name.clone(),
+                    reason: format!("UNEVALUATED: {}: {e}", lock.display()),
+                });
+                infra_failure = true;
+                continue;
+            }
+        };
+        let mut yank_notes: Vec<String> = Vec::new();
+        match index.yanked_instances(&lock_text) {
+            Ok(yanked) => {
+                for i in yanked {
+                    let key = (i.package.clone(), i.version.clone());
+                    if let Some(g) = groups.get_mut(&key) {
+                        g.1.push("yanked".into());
+                        continue;
+                    }
+                    match compatible_series(&i.version) {
+                        Some(range) => {
+                            let g = groups.entry(key).or_default();
+                            g.0.push(vec![range]);
+                            g.1.push("yanked".into());
+                        }
+                        None => yank_notes.push(format!(
+                            "{} {}: yanked, and a 0.0.x version has no compatible newer series",
+                            i.package, i.version
+                        )),
+                    }
+                }
+            }
+            Err(errs) => {
+                refusals.push(Refusal {
+                    tool: p.name.clone(),
+                    reason: format!(
+                        "UNEVALUATED: yanked check ({} lookup(s) failed): {}",
+                        errs.len(),
+                        errs.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
+                    ),
+                });
+                infra_failure = true;
+                continue;
+            }
+        }
+        if groups.is_empty() {
+            refusals.push(Refusal {
+                tool: p.name.clone(),
+                reason: format!(
+                    "nothing fixable: no instance with a RustSec patched range, nothing yanked                      with a compatible successor (lock: {lock_src}){}",
+                    if yank_notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", yank_notes.join("; "))
+                    }
+                ),
+            });
+            continue;
+        }
         let mut directives: Vec<Directive> = Vec::new();
         let mut fixes: Vec<String> = Vec::new();
-        let mut notes: Vec<String> = Vec::new();
+        let mut notes: Vec<String> = yank_notes;
         let prior_versions = std::fs::read_to_string(locks_dir.join(format!("{}.lock", p.name)))
             .map(|t| crate::freeze::lock_package_versions(&t))
             .unwrap_or_default();
@@ -378,10 +463,16 @@ pub fn run(args: &[String]) -> i32 {
                         version: target,
                         at: Some(cur.clone()),
                     });
-                    fixes.extend(ids.iter().cloned());
+                    fixes.extend(ids.iter().map(|id| {
+                        if id == "yanked" {
+                            format!("yanked {pkg} {cur}")
+                        } else {
+                            id.clone()
+                        }
+                    }));
                 }
                 Ok(None) => notes.push(format!(
-                    "{pkg} {cur}: patched range {reqs:?} exists, no soaked ({SOAK_DAYS}d) non-yanked version reaches it yet"
+                    "{pkg} {cur}: fix range {reqs:?} exists, no soaked ({SOAK_DAYS}d) non-yanked version reaches it yet"
                 )),
                 Err(e) => notes.push(format!("{pkg} {cur}: UNEVALUATED — {e} ({})", ids.join(", "))),
             }
@@ -452,14 +543,17 @@ pub fn run(args: &[String]) -> i32 {
                 .collect();
             refusals.push(Refusal {
                 tool: p.name.clone(),
-                reason: format!(
-                    "freeze refused {}:\n{}",
-                    directives
-                        .iter()
-                        .map(|d| format!("{}={}", d.spec(), d.version))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    tail.join("\n")
+                reason: with_pending(
+                    format!(
+                        "freeze refused {}:\n{}",
+                        directives
+                            .iter()
+                            .map(|d| format!("{}={}", d.spec(), d.version))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        tail.join("\n")
+                    ),
+                    &notes,
                 ),
             });
             continue;
@@ -502,9 +596,12 @@ pub fn run(args: &[String]) -> i32 {
             let _ = std::fs::remove_file(&written);
             refusals.push(Refusal {
                 tool: p.name.clone(),
-                reason: format!(
-                    "resolver pulled along a package that fails the target bar — {}",
-                    bad.join("; ")
+                reason: with_pending(
+                    format!(
+                        "resolver pulled along a package that fails the target bar — {}",
+                        bad.join("; ")
+                    ),
+                    &notes,
                 ),
             });
             continue;
@@ -516,6 +613,7 @@ pub fn run(args: &[String]) -> i32 {
                 .map(|d| format!("{}={}", d.spec(), d.version))
                 .collect(),
             fixes,
+            pending: notes,
             moved,
             lock: format!("locks/{}.lock", p.name),
             freeze_report: report,
@@ -543,6 +641,13 @@ pub fn run(args: &[String]) -> i32 {
                 .join(", ")
         );
         let _ = writeln!(md, "- fixes: {}", p.fixes.join(", "));
+        if !p.pending.is_empty() {
+            let _ = writeln!(
+                md,
+                "- pending (no proposable fix yet): {}",
+                p.pending.join("; ")
+            );
+        }
         if p.moved.is_empty() {
             md.push_str("- transitive moves: none\n");
         } else {
@@ -576,7 +681,7 @@ pub fn run(args: &[String]) -> i32 {
         "advisoryDb": db,
         "soakDays": SOAK_DAYS,
         "proposals": proposals.iter().map(|p| serde_json::json!({
-            "tool": p.tool, "directives": p.directives, "fixes": p.fixes,
+            "tool": p.tool, "directives": p.directives, "fixes": p.fixes, "pending": p.pending,
             "moved": p.moved.iter().map(|(n, v, a)| serde_json::json!({"package": n, "version": v, "ageDays": a})).collect::<Vec<_>>(),
             "lock": p.lock,
         })).collect::<Vec<_>>(),
@@ -639,6 +744,43 @@ mod tests {
         serde_json::json!({"versions": list.iter().map(|(num, created, yanked)| serde_json::json!({
             "num": num, "created_at": format!("{created}T00:00:00Z"), "yanked": yanked
         })).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn a_yank_is_fixed_within_its_compatible_series() {
+        assert_eq!(
+            compatible_series("0.2.17").as_deref(),
+            Some(">0.2.17, <0.3.0")
+        );
+        assert_eq!(
+            compatible_series("1.4.2").as_deref(),
+            Some(">1.4.2, <2.0.0")
+        );
+        assert_eq!(
+            compatible_series("2.0.0-rc.1").as_deref(),
+            Some(">2.0.0, <3.0.0")
+        );
+        assert_eq!(
+            compatible_series("0.0.3"),
+            None,
+            "0.0.x has no compatible newer version"
+        );
+        assert_eq!(compatible_series("1.2"), None, "not a full version");
+        // The pin-project-lite case: 0.2.15..0.2.18 yanked, 0.2.19 published 2026-12-02.
+        let v = versions(&[
+            ("0.2.17", "2026-02-27", true),
+            ("0.2.18", "2026-11-19", true),
+            ("0.2.19", "2026-12-02", false),
+            ("0.3.0", "2026-01-01", false), // soaked, but outside the compatible series
+        ]);
+        let reqs = vec![vec![compatible_series("0.2.17").unwrap()]];
+        let dec_07 = 1_796_601_600; // 2026-12-07T00:00:00Z: 0.2.19 is 5d old
+        let dec_10 = 1_796_860_800; // 2026-12-10T00:00:00Z: 8d old
+        assert_eq!(pick_target("0.2.17", &v, &reqs, dec_07).unwrap(), None);
+        assert_eq!(
+            pick_target("0.2.17", &v, &reqs, dec_10).unwrap(),
+            Some("0.2.19".to_string())
+        );
     }
 
     #[test]

@@ -98,7 +98,9 @@ jobs:
 
   notify:
     needs: compute
-    if: needs.compute.outputs.count != '0' && needs.compute.outputs.count != ''
+    # Only main's run speaks for main: a dispatch on a branch (a test of the computation)
+    # computes and uploads, and never edits the one proposal issue.
+    if: github.ref == 'refs/heads/main' && needs.compute.outputs.count != '0' && needs.compute.outputs.count != ''
     runs-on: ubuntu-24.04
     permissions:
       issues: write          # the one proposal issue; nothing else
