@@ -343,6 +343,8 @@ pub fn run(args: &[String]) -> i32 {
 
     let tmp = std::env::temp_dir();
     let mut first = true;
+    // Yanked versions from the crates.io index itself (yanked.rs): one cache for the run.
+    let mut index = crate::yanked::Index::default();
     let mut fail = false;
     let mut unevaluated = 0;
     // Only the FETCHING run echoes database.last-commit; --no-fetch runs omit it. Every run
@@ -434,7 +436,39 @@ pub fn run(args: &[String]) -> i32 {
             fail = true;
             continue;
         }
-        let fresh = extract_instances(&audit);
+        let mut fresh = extract_instances(&audit);
+        // cargo-audit's yanked list is incomplete here (--no-fetch reads only the local index
+        // cache; JSON mode hides an index failure): read the registry directly. A lookup that
+        // fails leaves the yanked axis unknown, so the tool is UNEVALUATED, never clean.
+        let lock_text = match std::fs::read_to_string(&lock) {
+            Ok(t) => t,
+            Err(e) => {
+                println!(
+                    "## {}
+  UNEVALUATED: {}: {e}",
+                    p.name,
+                    lock.display()
+                );
+                unevaluated += 1;
+                fail = true;
+                continue;
+            }
+        };
+        match index.yanked_instances(&lock_text) {
+            Ok(y) => fresh.extend(y),
+            Err(errs) => {
+                println!(
+                    "## {}
+  UNEVALUATED: yanked check ({} lookup(s) failed): {}",
+                    p.name,
+                    errs.len(),
+                    errs.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
+                );
+                unevaluated += 1;
+                fail = true;
+                continue;
+            }
+        }
         let (new, carried, gone) = classify(&baseline, &fresh);
         let stops = floors.vuln_stops(&fresh, &crate::floors::extract_cvss(&audit));
 

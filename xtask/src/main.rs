@@ -74,6 +74,7 @@ mod unit_graph;
 mod vdr;
 /// `xtask ci` step: cargo-vet exemptions for xtask stay off every lane's build graph.
 mod vet_guard;
+mod yanked;
 
 /// The app crate lives in a sibling directory; xtask shells into it so app's
 /// build-std/nightly config applies (it's scoped to app/.cargo/config.toml).
