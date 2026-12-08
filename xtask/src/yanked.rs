@@ -117,13 +117,20 @@ impl Index {
 
 fn fetch(name: &str) -> Result<Vec<(String, bool)>, String> {
     let url = format!("https://index.crates.io/{}", index_path(name));
-    // -q first: no .curlrc. https only, no redirects.
+    // -q first: no .curlrc. https only, no redirects. A run makes ~1,300 of these requests, so
+    // one dropped connection must not make a tool UNEVALUATED: retry any error three times. A
+    // crate the index truly lacks still fails, after the retries.
     let out = Command::new("curl")
         .args([
             "-q",
             "-sSf",
             "--proto",
             "=https",
+            "--retry",
+            "3",
+            "--retry-all-errors",
+            "--retry-delay",
+            "1",
             "-H",
             "User-Agent: hp-thermal-monitor",
             &url,
