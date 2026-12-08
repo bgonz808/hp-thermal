@@ -50,6 +50,9 @@ jobs:
       - name: Verify MSVC toolchain authenticity (before anything compiles)
         uses: ./.github/actions/verify-msvc
 
+      - name: Install the pinned toolchain (manifest-digest verified)
+        uses: ./.github/actions/install-toolchain
+
       - name: Fetch prior-blessed auditor (digest + attestation verified)
         id: auditor
         uses: ./.github/actions/fetch-tools

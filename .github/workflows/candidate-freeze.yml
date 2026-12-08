@@ -17,13 +17,20 @@ name: Candidate freeze (dry-run by default)
 # even then this workflow BLESSES NOTHING: the lock is uploaded as an artifact for review and
 # commit, the digest still comes from build-tools.yml, and `xtask gate` still evaluates it.
 #
-# `freeze` refuses unless the move is provably safe AND better: every target must exist, be
-# non-yanked and past soak; the advisory delta is measured before-vs-after at ONE DB state;
-# and a resolution that ADDS an advisory instance is refused unless allow_added is set.
+# `freeze` refuses unless the move is provably safe AND better: every directive target and every
+# entry the resolution adds must exist on crates.io, be non-yanked, be past soak and pin the
+# checksum crates.io publishes (#523); the advisory delta is measured before-vs-after at ONE DB
+# state; a resolution that ADDS an advisory instance is refused unless allow_added is set; and
+# with require_improvement (the default) one that fixes nothing is refused.
 #
-# NOTE: the frozen lock is a pure function of (rev, directives) — freeze always starts from
-# UPSTREAM's lock. So the directive list must be COMPLETE: re-freezing without an earlier
-# directive silently drops that fix. Keep the full list in the dispatch input.
+# STARTING POINT: the committed frozen lock when the tool has one (tools/locks/<tool>.lock, as
+# both --base and --prior-lock), with the tool's patches staged (tools/patches/<tool>), exactly as
+# the producer builds and as freeze-propose computes. Directives are incremental: list only the
+# moves you want now. A tool without a frozen lock starts from upstream's lock.
+#
+# Reviewed exceptions are inputs, never defaults: accept_new names a new package that a committed
+# `lock-shape` statement already accepts (the flag alone does nothing), and
+# allow_publisher_change names a crate whose new crates.io publisher has been reviewed.
 
 on:
   workflow_dispatch:
@@ -33,9 +40,10 @@ on:
         type: string
         required: true
       updates:
-        description: "Space-separated pkg=version directives (the COMPLETE list)."
+        description: "Space-separated pkg[@current]=version directives; optional when the tool has patches (a patches-only freeze reconciles the lock)."
         type: string
-        required: true
+        required: false
+        default: ""
       dry_run:
         description: "Evaluate and report only; write no lock."
         type: boolean
@@ -44,6 +52,20 @@ on:
         description: "Permit a resolution that ADDS an advisory instance (a deliberate trade)."
         type: boolean
         default: false
+      require_improvement:
+        description: "Refuse a resolution that fixes no advisory instance (the strictly-better certificate)."
+        type: boolean
+        default: true
+      accept_new:
+        description: "Space-separated new package names to accept; each needs a committed lock-shape statement for this tool."
+        type: string
+        required: false
+        default: ""
+      allow_publisher_change:
+        description: "Space-separated crates whose new crates.io publisher has been reviewed."
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -62,6 +84,9 @@ jobs:
       - name: Verify MSVC toolchain authenticity (before anything compiles)
         uses: ./.github/actions/verify-msvc
 
+      - name: Install the pinned toolchain (manifest-digest verified)
+        uses: ./.github/actions/install-toolchain
+
       - name: Fetch prior-blessed auditor (digest + attestation verified)
         id: auditor
         uses: ./.github/actions/fetch-tools
@@ -72,6 +97,12 @@ jobs:
           verify-attestations: "true"
           lock-ref: main
 
+      - name: Canary - the auditor must still detect a known-bad (#223)
+        shell: bash
+        env:
+          PINNED_TOOLS_DIR: ${{ steps.auditor.outputs.tools-dir }}
+        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- canary --tool cargo-audit
+
       - name: Freeze
         shell: bash
         env:
@@ -80,8 +111,15 @@ jobs:
           UPDATES: ${{ inputs.updates }}
           DRY: ${{ inputs.dry_run }}
           ALLOW_ADDED: ${{ inputs.allow_added }}
+          REQUIRE: ${{ inputs.require_improvement }}
+          ACCEPT_NEW: ${{ inputs.accept_new }}
+          PUBLISHER: ${{ inputs.allow_publisher_change }}
         run: |
           set -euo pipefail
+          set -f   # inputs are split on whitespace below; never glob-expanded
+          # Refuse, do not sanitize: every input is checked against its grammar before use.
+          name_re='^[A-Za-z0-9_-]+$'
+          [[ "$TOOL" =~ $name_re ]] || { echo "::error::refusing tool name '$TOOL'"; exit 1; }
           # repo + rev come from the committed pin — never from dispatch input, so a freeze
           # can only ever target the rev we already trust.
           line=$(grep -vE '^\s*#|^\s*$' tools/TOOLS.lock | sed 's/[[:space:]]*#.*$//' \
@@ -91,10 +129,30 @@ jobs:
           rev=$(echo "$line" | awk '{print $3}')
           echo "freezing $TOOL from $repo@$rev"
 
-          args=(freeze --tool "$TOOL" --repo "$repo" --rev "$rev")
-          for u in $UPDATES; do args+=(--update "$u"); done
+          args=(freeze --tool "$TOOL" --repo "$repo" --rev "$rev" --out-dir out)
+          lock="tools/locks/$TOOL.lock"
+          if [ -f "$lock" ]; then
+            args+=(--base "$lock" --prior-lock "$lock")
+          else
+            echo "no frozen lock for $TOOL: starting from upstream's"
+          fi
+          [ -d "tools/patches/$TOOL" ] && args+=(--patches "tools/patches/$TOOL")
+          directive_re='^[A-Za-z0-9_-]+(@[0-9A-Za-z.+-]+)?=[0-9A-Za-z.+-]+$'
+          for u in $UPDATES; do
+            [[ "$u" =~ $directive_re ]] || { echo "::error::refusing directive '$u'"; exit 1; }
+            args+=(--update "$u")
+          done
+          for n in $ACCEPT_NEW; do
+            [[ "$n" =~ $name_re ]] || { echo "::error::refusing package name '$n'"; exit 1; }
+            args+=(--accept-new-package "$n")
+          done
+          for n in $PUBLISHER; do
+            [[ "$n" =~ $name_re ]] || { echo "::error::refusing package name '$n'"; exit 1; }
+            args+=(--allow-publisher-change "$n")
+          done
           [ "$DRY" = "true" ] && args+=(--dry-run)
           [ "$ALLOW_ADDED" = "true" ] && args+=(--allow-added-advisories)
+          [ "$REQUIRE" = "true" ] && args+=(--require-improvement)
 
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- "${args[@]}" | tee freeze-report.txt
 
@@ -105,6 +163,6 @@ jobs:
           name: freeze-${{ inputs.tool }}
           path: |
             freeze-report.txt
-            tools/locks/*.lock
+            out/*.lock
           if-no-files-found: warn
           retention-days: 30

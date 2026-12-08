@@ -134,17 +134,18 @@ pub(crate) const HARDENING_BITS: &[(&str, u16)] = &[
 /// Mitigations that must be present on EVERY binary we produce, whatever a manifest says --
 /// the hardening analogue of BASELINE_DENY. A manifest can record additional posture; it can
 /// never sign away one of these.
-/// MEASURED, not aspirational. Every binary we currently produce sets these three, so the
-/// floor is enforceable today without weakening anything.
-///
-/// CONTROL_FLOW_GUARD is deliberately NOT here yet, and that is a recorded deficiency rather
-/// than an opinion: measured 2026-08-24, hp-thermal.exe sets CFG (our build config asks for
-/// it) while all five build tools do NOT, because they are produced by `cargo install` under
-/// default rustc settings. Putting CFG in the floor today would fail every tool immediately;
-/// leaving it undeclared would hide the gap. It is therefore captured per-binary in each
-/// manifest below, so the ratchet still fires on any change, and closing the gap for the
-/// tools is tracked separately -- it forces a full re-bless, since it changes every digest.
-const HARDENING_FLOOR_PE: &[&str] = &["ASLR_DYNAMICBASE", "DEP_NX", "HIGH_ENTROPY_VA"];
+/// MEASURED, not aspirational: every PE binary we produce sets all five (the caps manifests in
+/// supply-chain/policy/caps/). The tools gained CONTROL_FLOW_GUARD and CET_COMPAT when the
+/// producer began building them with `-C control-flow-guard=checks` and `/CETCOMPAT` (#300,
+/// #304, #315); hp-thermal.exe sets both from its own build config. A binary that loses either
+/// now fails here, whatever its manifest says.
+const HARDENING_FLOOR_PE: &[&str] = &[
+    "ASLR_DYNAMICBASE",
+    "CET_COMPAT",
+    "CONTROL_FLOW_GUARD",
+    "DEP_NX",
+    "HIGH_ENTROPY_VA",
+];
 
 /// ELF floor. Higher than the PE floor on purpose, and for a factual reason rather than a
 /// preference: rustc enables PIE, non-executable memory, and RELRO + immediate binding BY
@@ -487,7 +488,7 @@ mod tests {
         );
         let man = manifest(
             r#"{"allow_imports":["kernel32.dll"],"allow_import_prefixes":["api-ms-win-"],
-                "expected_dynamic":["getprocaddress"],"hardening":["ASLR_DYNAMICBASE","DEP_NX","HIGH_ENTROPY_VA"]}"#,
+                "expected_dynamic":["getprocaddress"],"hardening":["ASLR_DYNAMICBASE","CET_COMPAT","CONTROL_FLOW_GUARD","DEP_NX","HIGH_ENTROPY_VA"]}"#,
         );
         assert!(check(&meas, &man).0.is_empty());
     }
@@ -593,8 +594,10 @@ mod tests {
 
     #[test]
     fn matching_hardening_passes() {
-        let meas = m_hard(&["ASLR_DYNAMICBASE", "DEP_NX", "HIGH_ENTROPY_VA"]);
-        let man = man_hard(r#"["ASLR_DYNAMICBASE","DEP_NX","HIGH_ENTROPY_VA"]"#);
+        let meas = m_hard(HARDENING_FLOOR_PE);
+        let man = man_hard(
+            r#"["ASLR_DYNAMICBASE","CET_COMPAT","CONTROL_FLOW_GUARD","DEP_NX","HIGH_ENTROPY_VA"]"#,
+        );
         assert!(check(&meas, &man).0.is_empty());
     }
 
