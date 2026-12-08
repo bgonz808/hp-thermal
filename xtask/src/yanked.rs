@@ -69,17 +69,49 @@ pub fn yanked_in(versions: &[(String, bool)], version: &str) -> Result<bool, Str
         .ok_or_else(|| format!("version {version} is not in the index"))
 }
 
+type Versions = Result<Vec<(String, bool)>, String>;
+
+/// After this many DIFFERENT crates fail in a row (each after its own retries), the index is
+/// treated as unreachable for the rest of the run: every further lookup fails at once with one
+/// message, instead of an outage costing ~1,300 doomed requests. A success resets the count.
+const BREAKER: usize = 3;
+
 /// One run's view of the index: each crate's file is fetched once, whichever lock asks first.
-#[derive(Default)]
 pub struct Index {
-    cache: HashMap<String, Result<Vec<(String, bool)>, String>>,
+    cache: HashMap<String, Versions>,
+    fetcher: fn(&str) -> Versions,
+    consecutive_failures: usize,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Index {
+            cache: HashMap::new(),
+            fetcher: fetch,
+            consecutive_failures: 0,
+        }
+    }
 }
 
 impl Index {
-    fn versions(&mut self, name: &str) -> &Result<Vec<(String, bool)>, String> {
-        self.cache
-            .entry(name.to_string())
-            .or_insert_with(|| fetch(name))
+    fn versions(&mut self, name: &str) -> &Versions {
+        if !self.cache.contains_key(name) {
+            let got = if self.consecutive_failures >= BREAKER {
+                Err(format!(
+                    "index unreachable: {BREAKER} consecutive crates failed after retries; not queried"
+                ))
+            } else {
+                let got = (self.fetcher)(name);
+                self.consecutive_failures = if got.is_ok() {
+                    0
+                } else {
+                    self.consecutive_failures + 1
+                };
+                got
+            };
+            self.cache.insert(name.to_string(), got);
+        }
+        &self.cache[name]
     }
 
     /// Every crates.io package of a Cargo.lock whose exact version is yanked, as the same
@@ -120,18 +152,19 @@ impl Index {
     }
 }
 
-fn fetch(name: &str) -> Result<Vec<(String, bool)>, String> {
+/// Seconds to wait before each retry: about 30 s in all, enough for a dropped connection or a
+/// short degradation. A longer outage is the breaker's job, and the next scheduled run's.
+const BACKOFF: &[u64] = &[2, 4, 8, 16];
+
+fn fetch(name: &str) -> Versions {
     let url = format!("https://index.crates.io/{}", index_path(name));
-    // A run makes ~1,300 of these requests, so one dropped connection must not make a tool
-    // UNEVALUATED. Each retry is a FRESH curl process whose output alone is kept: curl's own
+    // Each attempt is a FRESH curl process whose output alone is kept: curl's own
     // --retry-all-errors resets an output file but not a pipe, so a partial first attempt would
     // be captured ahead of the full retry. A crate the index truly lacks still fails, after the
     // retries; a successful response that does not parse fails at once.
     let mut last = String::new();
-    for attempt in 0..4 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
+    for wait in std::iter::once(0).chain(BACKOFF.iter().copied()) {
+        std::thread::sleep(std::time::Duration::from_secs(wait));
         // -q first: no .curlrc. https only, no redirects.
         let out = Command::new("curl")
             .args([
@@ -154,12 +187,89 @@ fn fetch(name: &str) -> Result<Vec<(String, bool)>, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Err(format!("{last} (4 attempts)"))
+    Err(format!("{last} ({} attempts)", BACKOFF.len() + 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_outage_trips_the_breaker_instead_of_querying_every_crate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn down(_: &str) -> Versions {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Err("index request failed".into())
+        }
+        let reg = CRATES_IO_SOURCE;
+        let lock: String = (0..10)
+            .map(|i| {
+                format!(
+                    "[[package]]
+name = \"c{i}\"
+version = \"1.0.0\"
+source = \"{reg}\"
+
+"
+                )
+            })
+            .collect();
+        let mut ix = Index {
+            fetcher: down,
+            ..Index::default()
+        };
+        let errs = ix.yanked_instances(&lock).unwrap_err();
+        assert_eq!(errs.len(), 10, "every package still reports");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            BREAKER,
+            "only BREAKER crates were queried"
+        );
+        assert!(
+            errs.iter()
+                .filter(|e| e.contains("index unreachable"))
+                .count()
+                == 10 - BREAKER
+        );
+    }
+
+    #[test]
+    fn a_success_resets_the_breaker() {
+        fn flaky(name: &str) -> Versions {
+            if name.contains("bad") {
+                Err("index request failed".into())
+            } else {
+                Ok(vec![("1.0.0".into(), false)])
+            }
+        }
+        let reg = CRATES_IO_SOURCE;
+        // lock_records sorts by name: a, b fail; c succeeds and resets; d, e fail; f succeeds.
+        let names = ["a-bad", "b-bad", "c-good", "d-bad", "e-bad", "f-good"];
+        let lock: String = names
+            .iter()
+            .map(|n| {
+                format!(
+                    "[[package]]
+name = \"{n}\"
+version = \"1.0.0\"
+source = \"{reg}\"
+
+"
+                )
+            })
+            .collect();
+        let mut ix = Index {
+            fetcher: flaky,
+            ..Index::default()
+        };
+        let errs = ix.yanked_instances(&lock).unwrap_err();
+        assert_eq!(errs.len(), 4);
+        assert!(
+            errs.iter().all(|e| !e.contains("index unreachable")),
+            "never 3 in a row: {errs:?}"
+        );
+    }
 
     #[test]
     fn index_paths_follow_cargos_layout() {
