@@ -79,6 +79,11 @@ jobs:
       - name: Cadence policy
         run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- cadence-check
 
+      # #358: each action repository resolves to one commit SHA across every workflow and
+      # composite action; a split needs a declared allowance with an issue and an expiry.
+      - name: One pinned SHA per action
+        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- action-pins
+
       - name: Checks (fmt / clippy / test, both feature configs)
         run: cargo run --locked --manifest-path xtask/Cargo.toml -- ci --fast
 
