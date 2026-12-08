@@ -35,6 +35,7 @@ pub fn index_path(name: &str) -> String {
 /// `(version, yanked)` for every line of a crate's index file.
 pub fn parse_index(text: &str) -> Result<Vec<(String, bool)>, String> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (i, line) in text
         .lines()
         .enumerate()
@@ -45,6 +46,10 @@ pub fn parse_index(text: &str) -> Result<Vec<(String, bool)>, String> {
         let vers = v.get("vers").and_then(|x| x.as_str());
         let yanked = v.get("yanked").and_then(|x| x.as_bool());
         match (vers, yanked) {
+            // A version listed twice is not an index file this parser can trust.
+            (Some(vers), Some(_)) if !seen.insert(vers.to_string()) => {
+                return Err(format!("index line {}: version {vers} listed twice", i + 1));
+            }
             (Some(vers), Some(y)) => out.push((vers.to_string(), y)),
             _ => return Err(format!("index line {}: no vers/yanked", i + 1)),
         }
@@ -117,34 +122,39 @@ impl Index {
 
 fn fetch(name: &str) -> Result<Vec<(String, bool)>, String> {
     let url = format!("https://index.crates.io/{}", index_path(name));
-    // -q first: no .curlrc. https only, no redirects. A run makes ~1,300 of these requests, so
-    // one dropped connection must not make a tool UNEVALUATED: retry any error three times. A
-    // crate the index truly lacks still fails, after the retries.
-    let out = Command::new("curl")
-        .args([
-            "-q",
-            "-sSf",
-            "--proto",
-            "=https",
-            "--retry",
-            "3",
-            "--retry-all-errors",
-            "--retry-delay",
-            "1",
-            "-H",
-            "User-Agent: hp-thermal-monitor",
-            &url,
-        ])
-        .output()
-        .map_err(|e| format!("curl: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
+    // A run makes ~1,300 of these requests, so one dropped connection must not make a tool
+    // UNEVALUATED. Each retry is a FRESH curl process whose output alone is kept: curl's own
+    // --retry-all-errors resets an output file but not a pipe, so a partial first attempt would
+    // be captured ahead of the full retry. A crate the index truly lacks still fails, after the
+    // retries; a successful response that does not parse fails at once.
+    let mut last = String::new();
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        // -q first: no .curlrc. https only, no redirects.
+        let out = Command::new("curl")
+            .args([
+                "-q",
+                "-sSf",
+                "--proto",
+                "=https",
+                "-H",
+                "User-Agent: hp-thermal-monitor",
+                &url,
+            ])
+            .output()
+            .map_err(|e| format!("curl: {e}"))?;
+        if out.status.success() {
+            return parse_index(&String::from_utf8_lossy(&out.stdout));
+        }
+        last = format!(
             "index request failed ({}): {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        );
     }
-    parse_index(&String::from_utf8_lossy(&out.stdout))
+    Err(format!("{last} (4 attempts)"))
 }
 
 #[cfg(test)]
@@ -177,6 +187,13 @@ mod tests {
             "no yanked flag"
         );
         assert!(parse_index("not json").is_err());
+        let twice = "{\"vers\":\"0.2.17\",\"yanked\":false}
+{\"vers\":\"0.2.17\",\"yanked\":true}
+";
+        assert!(
+            parse_index(twice).is_err(),
+            "a duplicated version entry refuses"
+        );
     }
 
     #[test]
