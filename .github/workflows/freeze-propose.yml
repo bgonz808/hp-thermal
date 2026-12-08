@@ -48,6 +48,9 @@ jobs:
       - name: Verify MSVC toolchain authenticity (before anything compiles)
         uses: ./.github/actions/verify-msvc
 
+      - name: Install the pinned toolchain (manifest-digest verified)
+        uses: ./.github/actions/install-toolchain
+
       - name: Fetch prior-blessed auditor (digest + attestation verified)
         id: auditor
         uses: ./.github/actions/fetch-tools
@@ -136,9 +139,15 @@ jobs:
                 | jq -r --arg t "$title" '[.[] | select(.title == $t and .author.is_bot and (.author.login == "app/github-actions" or .author.login == "github-actions"))][0].number // empty')
           if [ -z "$n" ]; then
             gh issue create --repo "$R" --title "$title" --body-file body.md
-          elif gh issue view "$n" --repo "$R" --json body --jq .body | grep -qF "proposals-sha256: $key"; then
-            echo "issue #$n already describes this proposal; nothing to notify"
           else
-            gh issue edit "$n" --repo "$R" --body-file body.md
-            gh issue comment "$n" --repo "$R" --body "Updated by run $RUN: $tools."
+            # Read the body first: a failed read stops the job (set -e) instead of reading as
+            # "changed", and grep on a here-string cannot race the writer the way a pipe does
+            # under pipefail (SC2337).
+            current=$(gh issue view "$n" --repo "$R" --json body --jq .body)
+            if grep -qF "proposals-sha256: $key" <<<"$current"; then
+              echo "issue #$n already describes this proposal; nothing to notify"
+            else
+              gh issue edit "$n" --repo "$R" --body-file body.md
+              gh issue comment "$n" --repo "$R" --body "Updated by run $RUN: $tools."
+            fi
           fi

@@ -1,4 +1,4 @@
-cargo-features = ["panic-immediate-abort", "trim-paths"]
+cargo-features = ["panic-immediate-abort"]
 
 [package]
 name = "hp-thermal"
