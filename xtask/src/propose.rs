@@ -215,9 +215,21 @@ struct Proposal {
     tool: String,
     directives: Vec<String>,
     fixes: Vec<String>,
+    /// Packages with a known problem and no proposable fix yet (not soaked, unreadable range),
+    /// reported beside the proposal rather than dropped because another directive went ahead.
+    pending: Vec<String>,
     moved: Vec<(String, String, i64)>,
     lock: String,
     freeze_report: String,
+}
+
+/// A refusal reason with the tool's pending notes appended, so they are not lost with it.
+fn with_pending(reason: String, pending: &[String]) -> String {
+    if pending.is_empty() {
+        reason
+    } else {
+        format!("{reason}\n  pending: {}", pending.join("; "))
+    }
 }
 
 #[derive(Debug)]
@@ -531,14 +543,17 @@ pub fn run(args: &[String]) -> i32 {
                 .collect();
             refusals.push(Refusal {
                 tool: p.name.clone(),
-                reason: format!(
-                    "freeze refused {}:\n{}",
-                    directives
-                        .iter()
-                        .map(|d| format!("{}={}", d.spec(), d.version))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    tail.join("\n")
+                reason: with_pending(
+                    format!(
+                        "freeze refused {}:\n{}",
+                        directives
+                            .iter()
+                            .map(|d| format!("{}={}", d.spec(), d.version))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        tail.join("\n")
+                    ),
+                    &notes,
                 ),
             });
             continue;
@@ -581,9 +596,12 @@ pub fn run(args: &[String]) -> i32 {
             let _ = std::fs::remove_file(&written);
             refusals.push(Refusal {
                 tool: p.name.clone(),
-                reason: format!(
-                    "resolver pulled along a package that fails the target bar — {}",
-                    bad.join("; ")
+                reason: with_pending(
+                    format!(
+                        "resolver pulled along a package that fails the target bar — {}",
+                        bad.join("; ")
+                    ),
+                    &notes,
                 ),
             });
             continue;
@@ -595,6 +613,7 @@ pub fn run(args: &[String]) -> i32 {
                 .map(|d| format!("{}={}", d.spec(), d.version))
                 .collect(),
             fixes,
+            pending: notes,
             moved,
             lock: format!("locks/{}.lock", p.name),
             freeze_report: report,
@@ -622,6 +641,13 @@ pub fn run(args: &[String]) -> i32 {
                 .join(", ")
         );
         let _ = writeln!(md, "- fixes: {}", p.fixes.join(", "));
+        if !p.pending.is_empty() {
+            let _ = writeln!(
+                md,
+                "- pending (no proposable fix yet): {}",
+                p.pending.join("; ")
+            );
+        }
         if p.moved.is_empty() {
             md.push_str("- transitive moves: none\n");
         } else {
@@ -655,7 +681,7 @@ pub fn run(args: &[String]) -> i32 {
         "advisoryDb": db,
         "soakDays": SOAK_DAYS,
         "proposals": proposals.iter().map(|p| serde_json::json!({
-            "tool": p.tool, "directives": p.directives, "fixes": p.fixes,
+            "tool": p.tool, "directives": p.directives, "fixes": p.fixes, "pending": p.pending,
             "moved": p.moved.iter().map(|(n, v, a)| serde_json::json!({"package": n, "version": v, "ageDays": a})).collect::<Vec<_>>(),
             "lock": p.lock,
         })).collect::<Vec<_>>(),
