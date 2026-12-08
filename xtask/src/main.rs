@@ -55,6 +55,7 @@ mod evidence_rev;
 mod propose;
 
 // #396: the in-repo writer of vuln.jsonl — hashes the auditor it runs, refuses an unblessed one.
+mod action_pins;
 /// `candidate-advance`: the bless cycle as idempotent stages (digest, vuln, caps, mal, summary).
 mod advance;
 mod build_env;
@@ -124,6 +125,7 @@ fn main() {
         Some("monitor-vuln") => monitor::run(&args),
         Some("eox-check") => eox::run(&args),
         Some("cadence-check") => cadence::run(&args),
+        Some("action-pins") => action_pins::run(&args),
         Some("verify-build-env") => build_env::run(&args),
         Some("build-record") => build_record::run(&args),
         Some("sbom-formulate") => formulate::run(&args),
