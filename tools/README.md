@@ -108,10 +108,9 @@ issue when an upstream cuts a release newer than the pin.
    new tool** — the reviewed digest is what the release job will trust.
 5. Merge. Every subsequent release downloads and verifies the new binary; no recompilation.
 
-Because Rust builds are not bit-reproducible, re-running `build-tools.yml` on the *same* rev
-yields a *different* digest. Build once per rev and keep that digest; the digest attests "what our
-reviewed workflow produced," not a value an outsider can independently re-derive — still a real
-anchor, weaker only than a reproducible build.
+Re-running `build-tools.yml` on unchanged inputs reproduces the blessed digests (see above; measured
+on #403), so a rebuild is a check, not a re-bless. A digest that moves without an input moving is a
+finding.
 
 ## Rollout status
 
