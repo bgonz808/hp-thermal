@@ -34,17 +34,17 @@ criteria = "safe-to-deploy"
 notes = "Reachable only through cfg(any()) dependency edges (serde_core -> serde_derive; serde_json -> serde), which no target satisfies; absent from the resolved build graph on both build lanes, verified by `xtask vet-guard` each CI run. Not compiled, not audited; retire this exemption when an imported audit covers the version."
 
 [[exemptions.serde]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 notes = "Reachable only through cfg(any()) dependency edges (serde_core -> serde_derive; serde_json -> serde), which no target satisfies; absent from the resolved build graph on both build lanes, verified by `xtask vet-guard` each CI run. Not compiled, not audited; retire this exemption when an imported audit covers the version."
 
 [[exemptions.serde_derive]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 notes = "Reachable only through cfg(any()) dependency edges (serde_core -> serde_derive; serde_json -> serde), which no target satisfies; absent from the resolved build graph on both build lanes, verified by `xtask vet-guard` each CI run. Not compiled, not audited; retire this exemption when an imported audit covers the version."
 
 [[exemptions.serde_json]]
-version = "1.0.154"
+version = "1.0.157"
 criteria = "safe-to-deploy"
 notes = "Compiled into xtask; no safe-to-deploy audit chain in any import set. Dated debt row in supply-chain/policy/vet-debt.json (expires 2027-02-12); xtask vet-guard fails CI when it lapses."
 

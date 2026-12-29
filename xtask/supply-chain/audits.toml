@@ -19,6 +19,12 @@ criteria = "safe-to-deploy"
 delta = "1.0.228 -> 1.0.229"
 notes = "Reviewed full diff: reborrow refactor of visit_seq (self instead of mut self; &mut *self.0), clippy lint rename, build.rs raises the rustc floor for enabling serde_derive from 1.61 to 1.71 (emits no_serde_derive below it); no unsafe, no new deps, no capability change. Base 1.0.228 is covered by the ISRG import."
 
+[[audits.serde_core]]
+who = "Robert J Gonzales <bgonz808@gmail.com>"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "Reviewed full serde_core diff, published from serde-rs/serde 7fc3b4c -> 0233d41 (tags v1.0.229, v1.0.230). rust-version 1.56 -> 1.71, the mismatch 1.0.229 was yanked for (serde-rs/serde#3088); build.rs drops the probes for rustc < 1.60/1.64/1.71 and the cfgs they set (no_target_has_atomic, no_std_atomic*, no_core_cstr, no_serde_derive), none active on our toolchain, and the matching cfg branches go; format strings inlined; the unstable never_type attribute removed. No unsafe, no new capability, no new dependencies."
+
 [[audits.zmij]]
 who = "Robert J Gonzales <bgonz808@gmail.com>"
 criteria = "safe-to-deploy"
