@@ -13,7 +13,6 @@
 //! and `locks/<tool>.lock` for tools TOOLS.lock pins; the locks are exactly the proposals' tools.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use serde_json::Value;
 
@@ -177,9 +176,9 @@ pub(crate) fn proposal_locks(
                     .and_then(|t| t.strip_suffix(".lock"))
                     .filter(|t| !t.contains(['/', '.']) && !t.is_empty())
                     .ok_or_else(|| format!("unexpected file `{other}` in the proposal"))?;
-                if !pinned.contains(tool) {
+                if !pinned.contains(tool) && !crate::freeze::IN_REPO_WORKSPACES.contains(&tool) {
                     return Err(format!(
-                        "`{other}` is for `{tool}`, which TOOLS.lock does not pin"
+                        "`{other}` is for `{tool}`, which TOOLS.lock does not pin and is no in-repo workspace"
                     ));
                 }
                 locks.insert(tool.to_string(), text()?);
@@ -303,16 +302,16 @@ pub(crate) fn apply(run_id: &str, no_commit: bool) -> Result<(), String> {
     if branch == "main" || branch == "HEAD" {
         return Err("check out a new branch first; freeze-apply never commits on main".into());
     }
-    if !git(&["status", "--porcelain", "--", "tools/locks"])?
+    if !git(&["status", "--porcelain", "--", "tools/locks", "app/Cargo.lock", "xtask/Cargo.lock"])?
         .trim()
         .is_empty()
     {
-        return Err("tools/locks has uncommitted changes".into());
+        return Err("tools/locks or an in-repo Cargo.lock has uncommitted changes".into());
     }
     let (proposals, locks) = fetch_proposal(run_id)?;
     let mut paths = Vec::new();
     for (tool, text) in &locks {
-        let p = PathBuf::from("tools/locks").join(format!("{tool}.lock"));
+        let p = crate::freeze::proposal_lock_path(tool);
         let old = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let changes = lock_changes(&old, text);
         if changes.is_empty() {
