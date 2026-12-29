@@ -222,7 +222,7 @@ pub(crate) fn lock_changes(old: &str, new: &str) -> Vec<String> {
         .collect()
 }
 
-fn apply(run_id: &str, no_commit: bool) -> Result<(), String> {
+pub(crate) fn apply(run_id: &str, no_commit: bool) -> Result<(), String> {
     let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?
         .trim()
         .to_string();
