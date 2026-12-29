@@ -1424,30 +1424,69 @@ pub(crate) fn auto_eligibility(
     why
 }
 
-/// Main's pinned windows cargo-audit, fetched from the `tools` release and digest-verified: the
-/// vuln stage's instrument, never the branch's own pin.
-fn fetch_main_auditor() -> Result<PathBuf, String> {
+/// Main's pinned windows cargo-audit: the vuln stage's instrument, never the branch's own pin.
+/// Fetched from the `tools` release into a NEW directory (never reused: TEMP is shared, and a
+/// DLL planted beside the exe would load first), refused if anything else is in it, held open
+/// without write or delete sharing from hashing through execution, then checked against main's
+/// digest AND its SLSA provenance exactly as fetch-tools checks it.
+struct Auditor {
+    exe: PathBuf,
+    _hold: std::fs::File,
+}
+
+#[cfg(windows)]
+fn hold_read_only(p: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_SHARE_READ only: others may read or execute it, none may write, rename or delete.
+    std::fs::OpenOptions::new().read(true).share_mode(1).open(p)
+}
+
+#[cfg(not(windows))]
+fn hold_read_only(p: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(p)
+}
+
+fn fetch_main_auditor() -> Result<Auditor, String> {
+    use std::io::Read;
     git(&["fetch", "--quiet", "origin", "main"])?;
     let main_lock = git(&["show", "origin/main:tools/TOOLS.lock"])?;
     let e = tools_lock_entry(&main_lock, "cargo-audit", "windows-x86_64")?;
-    let dir = std::env::temp_dir().join(format!("candidate-advance-auditor-{}", short(&e.sha)));
-    let exe = dir.join("cargo-audit.exe");
-    if !exe.is_file() {
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-        let asset = format!("cargo-audit-{}.exe", &e.sha[..12]);
-        gh(&[
-            "release",
-            "download",
-            STORE_TAG,
-            "-p",
-            &asset,
-            "-D",
-            &dir.to_string_lossy(),
-        ])?;
-        std::fs::rename(dir.join(&asset), &exe).map_err(|err| err.to_string())?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "candidate-advance-auditor-{}-{nonce}",
+        std::process::id()
+    ));
+    // create_dir, not create_dir_all: a directory that already exists is someone else's.
+    std::fs::create_dir(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    let asset = format!("cargo-audit-{}.exe", &e.sha[..12]);
+    gh(&[
+        "release",
+        "download",
+        STORE_TAG,
+        "-p",
+        &asset,
+        "-D",
+        &dir.to_string_lossy(),
+    ])?;
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .map_err(|err| err.to_string())?
+        .flatten()
+        .map(|x| x.file_name().to_string_lossy().into_owned())
+        .collect();
+    if names != [asset.clone()] {
+        return Err(format!(
+            "the auditor directory holds {names:?}, not exactly {asset}"
+        ));
     }
-    let got = crate::sha256::sha256_hex(&std::fs::read(&exe).map_err(|err| err.to_string())?);
+    let exe = dir.join(&asset);
+    let mut hold = hold_read_only(&exe).map_err(|err| format!("{}: {err}", exe.display()))?;
+    let mut bytes = Vec::new();
+    hold.read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    let got = crate::sha256::sha256_hex(&bytes);
     if got != e.sha {
         return Err(format!(
             "fetched cargo-audit hashes {}, main pins {}; not used",
@@ -1455,11 +1494,35 @@ fn fetch_main_auditor() -> Result<PathBuf, String> {
             short(&e.sha)
         ));
     }
+    let repo = gh(&[
+        "repo",
+        "view",
+        "--json",
+        "nameWithOwner",
+        "--jq",
+        ".nameWithOwner",
+    ])?;
+    let repo = repo.trim();
+    let identity = format!(
+        "^https://github\\.com/{}/\\.github/workflows/build-tools-pipeline\\.yml@refs/heads/(main|candidate/[A-Za-z0-9._/-]+)$",
+        repo.replace('.', "\\.")
+    );
+    gh(&[
+        "attestation",
+        "verify",
+        &exe.to_string_lossy(),
+        "--repo",
+        repo,
+        "--cert-identity-regex",
+        &identity,
+        "--deny-self-hosted-runners",
+    ])
+    .map_err(|err| format!("no valid provenance attestation for {asset}: {err}"))?;
     println!(
-        "  auditor: main's cargo-audit {} (digest verified)",
+        "  auditor: main's cargo-audit {} (digest and SLSA provenance verified)",
         short(&e.sha)
     );
-    Ok(exe)
+    Ok(Auditor { exe, _hold: hold })
 }
 
 /// The open PR whose head is `branch`, or a new draft one.
@@ -1491,27 +1554,100 @@ fn ensure_pr(branch: &str, title: &str) -> Result<String, String> {
         .ok_or_else(|| format!("gh pr create printed no PR URL: {url}"))
 }
 
-/// The `evaluate` (candidate-eval) check on the PR's current head: Some(pass) once it finished,
-/// None if it did not finish within `wait`.
-fn gate_verdict(pr: &str, wait: Duration) -> Result<Option<bool>, String> {
+/// The gate's verdict for exactly `head`: the candidate-eval.yml `pull_request` run on that
+/// commit, with the PR's head re-checked before and after reading it. Some(pass) once that run
+/// finished; None if it did not within `wait`. A PR whose head moved is an error.
+fn gate_verdict(pr: &str, head: &str, wait: Duration) -> Result<Option<bool>, String> {
+    let pr_head = || -> Result<String, String> {
+        Ok(s(
+            &gh_json(&["pr", "view", pr, "--json", "headRefOid"])?,
+            &["headRefOid"],
+        ))
+    };
     let start = Instant::now();
     loop {
-        let v = gh_json(&["pr", "checks", pr, "--json", "name,state"]).unwrap_or(Value::Null);
-        if let Some(c) = v
+        if pr_head()? != head {
+            return Err(format!("PR #{pr} no longer points at {}", short(head)));
+        }
+        let runs = gh_json(&[
+            "run",
+            "list",
+            "--workflow",
+            "candidate-eval.yml",
+            "--commit",
+            head,
+            "--event",
+            "pull_request",
+            "--limit",
+            "5",
+            "--json",
+            "databaseId,headSha,status,conclusion",
+        ])?;
+        let done = runs
             .as_array()
-            .and_then(|a| a.iter().find(|c| s(c, &["name"]) == "evaluate"))
-        {
-            match s(c, &["state"]).as_str() {
-                "SUCCESS" => return Ok(Some(true)),
-                "FAILURE" | "ERROR" | "CANCELLED" => return Ok(Some(false)),
-                _ => {}
+            .into_iter()
+            .flatten()
+            .filter(|r| s(r, &["headSha"]) == head)
+            .find(|r| s(r, &["status"]) == "completed")
+            .map(|r| s(r, &["conclusion"]) == "success");
+        if let Some(pass) = done {
+            if pr_head()? != head {
+                return Err(format!("PR #{pr} moved while its gate was read"));
             }
+            return Ok(Some(pass));
         }
         if start.elapsed() > wait {
             return Ok(None);
         }
         std::thread::sleep(Duration::from_secs(30));
     }
+}
+
+/// Paths a lock-fix bless may change: the rebuilt tools' locks, TOOLS.lock, and their evidence.
+/// Anything else on the branch is reported, and makes the batch not auto-eligible.
+fn out_of_scope(changed: &str, tools: &[String]) -> Vec<String> {
+    changed
+        .lines()
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            *p != TOOLS_LOCK
+                && !tools.iter().any(|t| {
+                    *p == format!("tools/locks/{t}.lock")
+                        || p.starts_with(&format!("supply-chain/evidence/{t}/"))
+                })
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// TOOLS.lock rows whose repo, rev or set of targets differ from main's, and digest changes on
+/// tools this batch did not rebuild: a lock-fix bless moves only the rebuilt tools' digests.
+fn tools_lock_drift(main: &str, head: &str, tools: &[String]) -> Vec<String> {
+    let key = |l: &ToolLine| (l.name.clone(), l.target.clone());
+    let (m, h) = (parse_tools_lock(main), parse_tools_lock(head));
+    let mut why = Vec::new();
+    let mk: Vec<_> = m.iter().map(key).collect();
+    let hk: Vec<_> = h.iter().map(key).collect();
+    if mk != hk {
+        why.push("TOOLS.lock rows differ from main's (a tool or target added or removed)".into());
+    }
+    for a in &h {
+        if let Some(b) = m.iter().find(|b| key(b) == key(a)) {
+            if a.repo != b.repo || a.rev != b.rev {
+                why.push(format!(
+                    "TOOLS.lock moves {} {} to another repo or rev",
+                    a.name, a.target
+                ));
+            }
+            if a.sha != b.sha && !tools.contains(&a.name) {
+                why.push(format!(
+                    "TOOLS.lock moves {} {}, which this batch did not rebuild",
+                    a.name, a.target
+                ));
+            }
+        }
+    }
+    why
 }
 
 fn push(branch: &str) -> Result<(), String> {
@@ -1543,7 +1679,7 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         git(&["log", "--format=%s", &format!("origin/main..{b}")])
             .map(|l| {
                 l.lines().any(|s| {
-                    s.starts_with("freeze-apply:") && s.contains(&format!("run {}", o.run))
+                    s.starts_with("freeze-apply:") && s.ends_with(&format!("run {})", o.run))
                 })
             })
             .unwrap_or(false)
@@ -1576,6 +1712,25 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         .collect();
     if tools.is_empty() {
         return Err("the branch changes no tools/locks/*.lock: nothing to rebuild".into());
+    }
+    // The branch's locks must be exactly the run's verified proposal: a resumed branch is held to
+    // what freeze-propose computed, not to whatever it carries now.
+    let (_, proposed) = crate::freeze_apply::fetch_proposal(&o.run)?;
+    let mut proposed_tools: Vec<String> = proposed.keys().cloned().collect();
+    proposed_tools.sort();
+    let mut have = tools.clone();
+    have.sort();
+    if proposed_tools != have {
+        return Err(format!(
+            "the branch changes locks for {have:?}; run {} proposed {proposed_tools:?}",
+            o.run
+        ));
+    }
+    for (t, text) in &proposed {
+        let rel = format!("tools/locks/{t}.lock");
+        if std::fs::read_to_string(&rel).map_err(|e| format!("{rel}: {e}"))? != *text {
+            return Err(format!("{rel} is not run {}'s proposed lock", o.run));
+        }
     }
     let tools_text = std::fs::read_to_string(TOOLS_LOCK).map_err(|e| e.to_string())?;
     let ctxs: Vec<Ctx> = parse_tools_lock(&tools_text)
@@ -1628,7 +1783,7 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         println!("## {} {}", ctx.tool, ctx.target);
         stage_digest(ctx, &producer, Some(&reason))?;
         push(&branch)?;
-        stage_vuln(ctx, &auditor, &provenance)?;
+        stage_vuln(ctx, &auditor.exe, &provenance)?;
         push(&branch)?;
         stage_caps(ctx, None, None, o.wait)?;
         push(&branch)?;
@@ -1649,8 +1804,10 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         outcomes.push(outcome);
     }
     let title = format!("bless: {}", titles.join("; "));
-    println!("# waiting for the gate on PR #{pr}");
-    let gate = gate_verdict(&pr, o.wait)?;
+    push(&branch)?;
+    let head = require_pushed(&branch)?;
+    println!("# waiting for the gate on PR #{pr} at {}", short(&head));
+    let gate = gate_verdict(&pr, &head, o.wait)?;
     // Eligibility for an unattended landing: reported, never acted on.
     let mut moves = Vec::new();
     for t in &tools {
@@ -1677,7 +1834,14 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
     ])?
     .lines()
     .any(|l| l.ends_with("acks.jsonl"));
-    let why = auto_eligibility(&moves, &outcomes, gate, acks_changed);
+    let mut why = auto_eligibility(&moves, &outcomes, gate, acks_changed);
+    let changed_all = git(&["diff", "--name-only", "origin/main...HEAD"])?;
+    for p in out_of_scope(&changed_all, &tools) {
+        why.push(format!("the branch changes {p}, outside a lock-fix bless"));
+    }
+    let main_tools = git(&["show", "origin/main:tools/TOOLS.lock"])?;
+    let head_tools = std::fs::read_to_string(TOOLS_LOCK).map_err(|e| e.to_string())?;
+    why.extend(tools_lock_drift(&main_tools, &head_tools, &tools));
     body.push_str(&format!(
         "### Auto-eligibility\n\n{}\n",
         if why.is_empty() {
@@ -1848,6 +2012,57 @@ mod tests {
 cargo-deny   EmbarkStudios/cargo-deny  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  windows-x86_64  1111111111111111111111111111111111111111111111111111111111111111  # v0.18\n\
 cargo-vet mozilla/cargo-vet bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb windows-x86_64 0000000000000000000000000000000000000000000000000000000000000000 # candidate\n\
 cargo-auditable  rust-secure-code/cargo-auditable  cccccccccccccccccccccccccccccccccccccccc  linux-x86_64  2222222222222222222222222222222222222222222222222222222222222222  # v0.7.7\n";
+
+    #[test]
+    fn a_lock_fix_bless_may_touch_only_its_locks_tools_lock_and_evidence() {
+        let tools = vec!["cargo-deny".to_string()];
+        let changed = "tools/TOOLS.lock\ntools/locks/cargo-deny.lock\nsupply-chain/evidence/cargo-deny/abc/vuln.jsonl\n\
+                       .github/workflows/ci.yml\ntools/locks/cargo-vet.lock\nsupply-chain/evidence/cargo-vet/x/acks.jsonl\n";
+        assert_eq!(
+            out_of_scope(changed, &tools),
+            [
+                ".github/workflows/ci.yml",
+                "tools/locks/cargo-vet.lock",
+                "supply-chain/evidence/cargo-vet/x/acks.jsonl"
+            ]
+        );
+        let row = |name: &str, rev: char, sha: char| {
+            format!(
+                "{name} o/r {} windows-x86_64 {}\n",
+                rev.to_string().repeat(40),
+                sha.to_string().repeat(64)
+            )
+        };
+        let main = [row("cargo-deny", 'a', '1'), row("cargo-vet", 'b', '2')].concat();
+        assert!(
+            tools_lock_drift(
+                &main,
+                &[row("cargo-deny", 'a', '3'), row("cargo-vet", 'b', '2')].concat(),
+                &tools
+            )
+            .is_empty()
+        );
+        let moved_rev = tools_lock_drift(
+            &main,
+            &[row("cargo-deny", 'c', '3'), row("cargo-vet", 'b', '2')].concat(),
+            &tools,
+        );
+        assert!(
+            moved_rev.iter().any(|w| w.contains("another repo or rev")),
+            "{moved_rev:?}"
+        );
+        let other = tools_lock_drift(
+            &main,
+            &[row("cargo-deny", 'a', '1'), row("cargo-vet", 'b', '9')].concat(),
+            &tools,
+        );
+        assert!(
+            other.iter().any(|w| w.contains("did not rebuild")),
+            "{other:?}"
+        );
+        let rows = tools_lock_drift(&main, &row("cargo-deny", 'a', '1'), &tools);
+        assert!(rows.iter().any(|w| w.contains("rows differ")), "{rows:?}");
+    }
 
     #[test]
     fn only_a_patch_step_in_the_same_minor_is_patch_level() {
