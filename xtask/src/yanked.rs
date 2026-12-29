@@ -14,6 +14,11 @@
 //! This reads each crates.io package's index file (`index.crates.io`, the sparse protocol) once
 //! per run. A fetch or parse failure, or an exact version the index does not list, is an error:
 //! the caller reports UNEVALUATED, never "not yanked".
+//!
+//! Two callers: the supply-chain monitor (every TOOLS.lock tool's lock) and `xtask yanked-check
+//! <lock>...`, which deps-audit runs daily over the locks no tool scan covers: the app, the std
+//! crates compiled into it, and xtask (serde 1.0.229, yanked 2026-12-08, sat in xtask's lock
+//! unflagged for three weeks).
 
 use std::collections::{BTreeSet, HashMap};
 use std::process::Command;
@@ -190,6 +195,75 @@ fn fetch(name: &str) -> Versions {
     Err(format!("{last} ({} attempts)", BACKOFF.len() + 1))
 }
 
+/// `yanked-check` over the named locks: one report line per lock or finding, and 0 only when
+/// every lock was read, had crates.io entries, and none is yanked.
+fn check_locks(paths: &[String], index: &mut Index) -> (Vec<String>, i32) {
+    let mut out = Vec::new();
+    let mut code = 0;
+    for path in paths {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                out.push(format!("{path}: UNEVALUATED -- {e}"));
+                code = 1;
+                continue;
+            }
+        };
+        let n = lock_records(&text)
+            .iter()
+            .filter(|r| r.source.as_deref() == Some(CRATES_IO_SOURCE))
+            .count();
+        if n == 0 {
+            // Every lock this checks has crates.io entries; none parsed means a file problem.
+            out.push(format!(
+                "{path}: UNEVALUATED -- no crates.io entries parsed"
+            ));
+            code = 1;
+            continue;
+        }
+        match index.yanked_instances(&text) {
+            Ok(y) if y.is_empty() => {
+                out.push(format!("{path}: {n} crates.io packages, none yanked"))
+            }
+            Ok(y) => {
+                for i in &y {
+                    out.push(format!(
+                        "{path}: YANKED {} {} -- move to a release that is not",
+                        i.package, i.version
+                    ));
+                }
+                code = 1;
+            }
+            Err(errs) => {
+                out.push(format!(
+                    "{path}: UNEVALUATED -- {} lookup(s) failed: {}",
+                    errs.len(),
+                    errs.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
+                ));
+                code = 1;
+            }
+        }
+    }
+    (out, code)
+}
+
+/// `cargo xtask yanked-check <lock>...`
+pub fn run(args: &[String]) -> i32 {
+    let paths: Vec<String> = args.iter().skip(1).cloned().collect();
+    if paths.is_empty() {
+        eprintln!("usage: cargo xtask yanked-check <Cargo.lock>...");
+        return 2;
+    }
+    let (lines, code) = check_locks(&paths, &mut Index::default());
+    for l in &lines {
+        println!("{l}");
+    }
+    if code != 0 {
+        eprintln!("yanked-check: a lock holds a yanked version or could not be evaluated");
+    }
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +343,49 @@ source = \"{reg}\"
             errs.iter().all(|e| !e.contains("index unreachable")),
             "never 3 in a row: {errs:?}"
         );
+    }
+
+    #[test]
+    fn yanked_check_fails_on_a_yank_an_unreadable_lock_or_an_empty_one() {
+        let d = std::env::temp_dir().join(format!("yanked-check-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let reg = CRATES_IO_SOURCE;
+        let write = |name: &str, body: &str| {
+            let p = d.join(name);
+            std::fs::write(&p, body).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let clean = write(
+            "clean.lock",
+            &format!("[[package]]\nname = \"url\"\nversion = \"2.5.9\"\nsource = \"{reg}\"\n"),
+        );
+        let yanked = write(
+            "yanked.lock",
+            &format!("[[package]]\nname = \"serde\"\nversion = \"1.0.229\"\nsource = \"{reg}\"\n"),
+        );
+        let empty = write(
+            "empty.lock",
+            "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        );
+        let mut ix = Index::default();
+        ix.seed("url", Ok(vec![("2.5.9".into(), false)]));
+        ix.seed(
+            "serde",
+            Ok(vec![("1.0.229".into(), true), ("1.0.230".into(), false)]),
+        );
+        let (lines, code) = check_locks(std::slice::from_ref(&clean), &mut ix);
+        assert_eq!((code, lines.len()), (0, 1));
+        assert!(lines[0].ends_with("1 crates.io packages, none yanked"));
+        let (lines, code) = check_locks(&[clean.clone(), yanked.clone()], &mut ix);
+        assert_eq!(code, 1);
+        assert!(lines[1].contains("YANKED serde 1.0.229"));
+        let missing = d.join("missing.lock").to_string_lossy().into_owned();
+        for p in [empty, missing] {
+            let (lines, code) = check_locks(std::slice::from_ref(&p), &mut ix);
+            assert_eq!(code, 1, "{p}");
+            assert!(lines[0].contains("UNEVALUATED"), "{lines:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
