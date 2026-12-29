@@ -945,7 +945,9 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
     if workspace.is_some() && (patches.is_some() || !repo.is_empty() || !rev.is_empty()) {
-        eprintln!("freeze: --workspace freezes an in-repo workspace; it takes no --repo, --rev or --patches");
+        eprintln!(
+            "freeze: --workspace freezes an in-repo workspace; it takes no --repo, --rev or --patches"
+        );
         return 2;
     }
     if workspace.is_some() {
@@ -1807,6 +1809,71 @@ mod tests {
             version: ver.into(),
             kind: "vulnerability".into(),
         }
+    }
+
+    #[test]
+    fn a_workspace_copy_leaves_build_output_and_vcs_behind() {
+        let root = std::env::temp_dir().join(format!("ws-copy-{}", std::process::id()));
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["src", "target/debug", ".git", ".cargo"] {
+            std::fs::create_dir_all(src.join(d)).unwrap();
+        }
+        for f in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "src/main.rs",
+            ".cargo/config.toml",
+            "target/debug/x.exe",
+            ".git/HEAD",
+        ] {
+            std::fs::write(src.join(f), b"x").unwrap();
+        }
+        copy_workspace(&src, &dst).unwrap();
+        for f in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "src/main.rs",
+            ".cargo/config.toml",
+        ] {
+            assert!(dst.join(f).is_file(), "{f} copied");
+        }
+        assert!(!dst.join("target").exists() && !dst.join(".git").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_workspace_freeze_takes_no_upstream_or_patches_and_maps_its_lock() {
+        let argv = |extra: &[&str]| -> Vec<String> {
+            [
+                "freeze",
+                "--tool",
+                "xtask",
+                "--workspace",
+                "xtask",
+                "--update",
+                "a=1.0.1",
+            ]
+            .iter()
+            .chain(extra)
+            .map(|s| s.to_string())
+            .collect()
+        };
+        assert_eq!(run(&argv(&["--repo", "o/r"])), 2);
+        assert_eq!(run(&argv(&["--rev", &"a".repeat(40)])), 2);
+        assert_eq!(run(&argv(&["--patches", "tools/patches/x"])), 2);
+        assert_eq!(
+            proposal_lock_path("app"),
+            PathBuf::from("app").join("Cargo.lock")
+        );
+        assert_eq!(
+            proposal_lock_path("xtask"),
+            PathBuf::from("xtask").join("Cargo.lock")
+        );
+        assert_eq!(
+            proposal_lock_path("cargo-vet"),
+            PathBuf::from("tools/locks").join("cargo-vet.lock")
+        );
     }
 
     fn rec(name: &str, version: &str, source: Option<&str>, sum: Option<&str>) -> LockRecord {
