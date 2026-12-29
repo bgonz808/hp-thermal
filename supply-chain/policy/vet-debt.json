@@ -4,11 +4,11 @@
   "xtask": [
     {
       "crate": "serde_json",
-      "version": "1.0.154",
+      "version": "1.0.157",
       "expires": "2027-02-12",
       "why": "No safe-to-deploy root in any import set (Google's full audits are safe-to-run; Mozilla and ISRG hold deltas only). Compiled into xtask. Under OSS-Fuzz continuous fuzzing. Audit in sittings or adopt an imported root before expiry.",
       "author": "bgonz808",
-      "recorded": "2026-11-12"
+      "recorded": "2026-12-29"
     },
     {
       "crate": "memchr",

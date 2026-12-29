@@ -12,8 +12,7 @@ description = "Cross-platform dev tooling for hp-thermal (check runner + binary 
 # Two dependencies. serde_json (gate.rs, #241): the evidence store is canonical
 # JSONL (OpenVEX/in-toto-aligned), and a hand-rolled JSON parser in the path that
 # evaluates security evidence trades a well-vetted dependency for bespoke-parser
-# risk. Its advisories so far (RUSTSEC-2026-0649/-0650) need the `raw_value`
-# feature, which xtask does not enable. miniz_oxide (pure Rust, #469): reads the
+# risk. miniz_oxide (pure Rust, #469): reads the
 # cargo-auditable list out of a pinned binary, unpacks .crate archives for reach
 # records, and reads/writes the freeze-apply artifact zip.
 # serde_json: value-navigation only — serde's derive feature stays OFF: the BUILD graph is
