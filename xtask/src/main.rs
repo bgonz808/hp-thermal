@@ -139,6 +139,7 @@ fn main() {
         Some("vdr") => vdr::run(&args),
         Some("reach") => reach::run(&args),
         Some("std-deps") => unit_graph::run(&args),
+        Some("yanked-check") => yanked::run(&args),
         Some("evidence-rev") => evidence_rev::run(&args),
         Some("slsa-vsa") => slsa_vsa::run(&args),
         Some("vet-guard") => {
