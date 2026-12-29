@@ -366,11 +366,28 @@ pub(crate) fn mal_absent(log: &str, digest: &str) -> bool {
 
 pub(crate) fn wait_run(id: &str, timeout: Duration) -> Result<String, String> {
     let start = Instant::now();
+    // Jobs held by an environment (tools-publish waits for the maintainer): reported each time
+    // the held set changes, since a later job is held only once the one before it finishes.
+    let mut held_before: Vec<String> = Vec::new();
     loop {
-        let v = gh_json(&["run", "view", id, "--json", "status,conclusion"])?;
+        let v = gh_json(&["run", "view", id, "--json", "status,conclusion,jobs"])?;
         if s(&v, &["status"]) == "completed" {
             return Ok(s(&v, &["conclusion"]));
         }
+        let held: Vec<String> = v["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|j| s(j, &["status"]) == "waiting")
+            .map(|j| s(j, &["name"]))
+            .collect();
+        if !held.is_empty() && held != held_before {
+            println!(
+                "# run {id}: {} waiting for a deployment approval (Actions -> the run -> Review deployments)",
+                held.join(", ")
+            );
+        }
+        held_before = held;
         if start.elapsed() > timeout {
             return Err(format!(
                 "run {id} still {} after {:?}",
@@ -1831,16 +1848,7 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         }
     };
     // The producer's jobs deploy to the tools-publish environment, which waits for the
-    // maintainer's approval: say so instead of waiting silently.
-    if s(
-        &gh_json(&["run", "view", &producer, "--json", "status"])?,
-        &["status"],
-    ) == "waiting"
-    {
-        println!(
-            "# producer run {producer} is waiting for its tools-publish deployment approval (Actions -> the run -> Review deployments)"
-        );
-    }
+    // maintainer's approval: wait_run reports each held job.
     let c = wait_run(&producer, o.producer_wait)?;
     if c != "success" {
         return Err(format!("producer run {producer} concluded `{c}`"));
