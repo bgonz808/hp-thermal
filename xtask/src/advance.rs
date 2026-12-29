@@ -1830,6 +1830,17 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
             id
         }
     };
+    // The producer's jobs deploy to the tools-publish environment, which waits for the
+    // maintainer's approval: say so instead of waiting silently.
+    if s(
+        &gh_json(&["run", "view", &producer, "--json", "status"])?,
+        &["status"],
+    ) == "waiting"
+    {
+        println!(
+            "# producer run {producer} is waiting for its tools-publish deployment approval (Actions -> the run -> Review deployments)"
+        );
+    }
     let c = wait_run(&producer, o.producer_wait)?;
     if c != "success" {
         return Err(format!("producer run {producer} concluded `{c}`"));
@@ -1840,14 +1851,25 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         "frozen by freeze-propose run {} (#405), applied with freeze-apply",
         o.run
     );
+    // Each stage for every tool before the next stage: a stop that needs a maintainer (most
+    // often a digest VT has never seen) then comes after everything else is recorded.
     for ctx in &ctxs {
-        println!("## {} {}", ctx.tool, ctx.target);
+        println!("## digest: {} {}", ctx.tool, ctx.target);
         stage_digest(ctx, &producer, Some(&reason))?;
-        push(&branch)?;
+    }
+    push(&branch)?;
+    for ctx in &ctxs {
+        println!("## vuln: {} {}", ctx.tool, ctx.target);
         stage_vuln(ctx, &auditor.exe, &provenance)?;
-        push(&branch)?;
+    }
+    push(&branch)?;
+    for ctx in &ctxs {
+        println!("## caps: {} {}", ctx.tool, ctx.target);
         stage_caps(ctx, None, None, o.wait)?;
         push(&branch)?;
+    }
+    for ctx in &ctxs {
+        println!("## mal: {} {}", ctx.tool, ctx.target);
         stage_mal(ctx, !o.submit_vt, o.panel_wait, o.wait)?;
         push(&branch)?;
     }
