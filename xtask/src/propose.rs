@@ -336,7 +336,7 @@ pub fn run(args: &[String]) -> i32 {
         let dest = tmp.join(format!("propose-{}.lock", p.name));
         let resolved = if workspace {
             let l = crate::freeze::proposal_lock_path(&p.name);
-            let src = format!("in-repo {}", l.display());
+            let src = format!("in-repo {}", l.to_string_lossy().replace('\\', "/"));
             Ok((l, src))
         } else {
             resolve_lock(&p.name, &p.repo, &p.rev, Some(&locks_dir), &dest)
@@ -435,7 +435,7 @@ pub fn run(args: &[String]) -> i32 {
             refusals.push(Refusal {
                 tool: p.name.clone(),
                 reason: format!(
-                    "nothing fixable: no instance with a RustSec patched range, nothing yanked                      with a compatible successor (lock: {lock_src}){}",
+                    "nothing fixable: no instance with a RustSec patched range, nothing yanked with a compatible successor (lock: {lock_src}){}",
                     if yank_notes.is_empty() {
                         String::new()
                     } else {
