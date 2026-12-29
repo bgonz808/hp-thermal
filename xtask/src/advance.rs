@@ -1425,10 +1425,10 @@ pub(crate) fn auto_eligibility(
 }
 
 /// Main's pinned windows cargo-audit: the vuln stage's instrument, never the branch's own pin.
-/// Fetched from the `tools` release into a NEW directory (never reused: TEMP is shared, and a
-/// DLL planted beside the exe would load first), refused if anything else is in it, held open
-/// without write or delete sharing from hashing through execution, then checked against main's
-/// digest AND its SLSA provenance exactly as fetch-tools checks it.
+/// Fetched from the `tools` release into a new private directory (`private_dir`), refused if
+/// anything else is in it, held open without write or delete sharing from hashing through
+/// execution, then checked against main's digest AND its SLSA provenance exactly as fetch-tools
+/// checks it.
 struct Auditor {
     exe: PathBuf,
     _hold: std::fs::File,
@@ -1446,21 +1446,76 @@ fn hold_read_only(p: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(p)
 }
 
+/// A new directory only the current user (with SYSTEM and Administrators) can open: under the
+/// per-user local app data rather than TEMP, with inherited ACEs removed and the DACL checked
+/// before anything is put in it. `create_dir`, not `create_dir_all`: one that exists is not ours.
+#[cfg(windows)]
+fn private_dir(label: &str) -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or("LOCALAPPDATA is unset")?
+        .join("hp-thermal");
+    std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("{label}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let who = run_capture("whoami", &["/user", "/fo", "csv", "/nh"])?;
+    let sid = who
+        .trim()
+        .rsplit(',')
+        .next()
+        .map(|x| x.trim_matches('"').to_string())
+        .filter(|x| x.starts_with("S-1-"))
+        .ok_or_else(|| format!("cannot read the current user's SID from `{}`", who.trim()))?;
+    let d = dir.to_string_lossy().into_owned();
+    // SYSTEM, Administrators, the current user; nothing inherited from the parent.
+    run_capture(
+        "icacls",
+        &[
+            &d,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            &format!("*{sid}:(OI)(CI)F"),
+        ],
+    )?;
+    let acl = run_capture("icacls", &[&d])?;
+    let aces = acl.lines().filter(|l| l.contains(":(")).count();
+    if aces != 3 {
+        return Err(format!(
+            "{d}: expected exactly 3 access entries after icacls, found {aces}"
+        ));
+    }
+    Ok(dir)
+}
+
+#[cfg(not(windows))]
+fn private_dir(label: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("{label}-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
 fn fetch_main_auditor() -> Result<Auditor, String> {
     use std::io::Read;
     git(&["fetch", "--quiet", "origin", "main"])?;
     let main_lock = git(&["show", "origin/main:tools/TOOLS.lock"])?;
     let e = tools_lock_entry(&main_lock, "cargo-audit", "windows-x86_64")?;
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "candidate-advance-auditor-{}-{nonce}",
-        std::process::id()
-    ));
-    // create_dir, not create_dir_all: a directory that already exists is someone else's.
-    std::fs::create_dir(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    // The blessed tools link with /DEPENDENTLOADFLAG:0x800 (#304), so their imports resolve from
+    // System32 only; the private directory covers the rest (runtime loads, swapping the exe).
+    let dir = private_dir("candidate-advance-auditor")?;
     let asset = format!("cargo-audit-{}.exe", &e.sha[..12]);
     gh(&[
         "release",
@@ -1583,12 +1638,15 @@ fn gate_verdict(pr: &str, head: &str, wait: Duration) -> Result<Option<bool>, St
             "--json",
             "databaseId,headSha,status,conclusion",
         ])?;
+        // The NEWEST run for this commit decides, and only once it finished: an older completed
+        // run is never read while a newer one is queued or running.
         let done = runs
             .as_array()
             .into_iter()
             .flatten()
             .filter(|r| s(r, &["headSha"]) == head)
-            .find(|r| s(r, &["status"]) == "completed")
+            .max_by_key(|r| r["databaseId"].as_u64().unwrap_or(0))
+            .filter(|r| s(r, &["status"]) == "completed")
             .map(|r| s(r, &["conclusion"]) == "success");
         if let Some(pass) = done {
             if pr_head()? != head {
@@ -1607,7 +1665,7 @@ fn gate_verdict(pr: &str, head: &str, wait: Duration) -> Result<Option<bool>, St
 /// Anything else on the branch is reported, and makes the batch not auto-eligible.
 fn out_of_scope(changed: &str, tools: &[String]) -> Vec<String> {
     changed
-        .lines()
+        .split(['\0', '\n'])
         .filter(|p| !p.is_empty())
         .filter(|p| {
             *p != TOOLS_LOCK
@@ -1698,15 +1756,18 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         b
     };
     // The tools this batch rebuilds: every tool whose frozen lock the branch changed.
+    // --no-renames: a rename lists both paths; -z: paths split on NUL, never on a newline.
     let changed = git(&[
         "diff",
         "--name-only",
+        "--no-renames",
+        "-z",
         "origin/main...HEAD",
         "--",
         "tools/locks",
     ])?;
     let tools: Vec<String> = changed
-        .lines()
+        .split('\0')
         .filter_map(|l| l.strip_prefix("tools/locks/")?.strip_suffix(".lock"))
         .map(str::to_string)
         .collect();
@@ -1828,14 +1889,22 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
     let acks_changed = git(&[
         "diff",
         "--name-only",
+        "--no-renames",
+        "-z",
         "origin/main...HEAD",
         "--",
         "supply-chain/evidence",
     ])?
-    .lines()
+    .split('\0')
     .any(|l| l.ends_with("acks.jsonl"));
     let mut why = auto_eligibility(&moves, &outcomes, gate, acks_changed);
-    let changed_all = git(&["diff", "--name-only", "origin/main...HEAD"])?;
+    let changed_all = git(&[
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "origin/main...HEAD",
+    ])?;
     for p in out_of_scope(&changed_all, &tools) {
         why.push(format!("the branch changes {p}, outside a lock-fix bless"));
     }
@@ -2012,6 +2081,20 @@ mod tests {
 cargo-deny   EmbarkStudios/cargo-deny  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  windows-x86_64  1111111111111111111111111111111111111111111111111111111111111111  # v0.18\n\
 cargo-vet mozilla/cargo-vet bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb windows-x86_64 0000000000000000000000000000000000000000000000000000000000000000 # candidate\n\
 cargo-auditable  rust-secure-code/cargo-auditable  cccccccccccccccccccccccccccccccccccccccc  linux-x86_64  2222222222222222222222222222222222222222222222222222222222222222  # v0.7.7\n";
+
+    #[test]
+    #[cfg(windows)]
+    fn the_auditor_directory_is_new_private_and_never_reused() {
+        let a = private_dir("xtask-test-private").unwrap();
+        let b = private_dir("xtask-test-private").unwrap();
+        assert_ne!(a, b, "a second call gets a new directory");
+        std::fs::write(a.join("probe"), b"x").expect("the current user can write it");
+        let acl = run_capture("icacls", &[&a.to_string_lossy()]).unwrap();
+        assert_eq!(acl.lines().filter(|l| l.contains(":(")).count(), 3, "{acl}");
+        assert!(!acl.contains("(I)"), "no inherited entries: {acl}");
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
 
     #[test]
     fn a_lock_fix_bless_may_touch_only_its_locks_tools_lock_and_evidence() {
