@@ -302,9 +302,16 @@ pub(crate) fn apply(run_id: &str, no_commit: bool) -> Result<(), String> {
     if branch == "main" || branch == "HEAD" {
         return Err("check out a new branch first; freeze-apply never commits on main".into());
     }
-    if !git(&["status", "--porcelain", "--", "tools/locks", "app/Cargo.lock", "xtask/Cargo.lock"])?
-        .trim()
-        .is_empty()
+    if !git(&[
+        "status",
+        "--porcelain",
+        "--",
+        "tools/locks",
+        "app/Cargo.lock",
+        "xtask/Cargo.lock",
+    ])?
+    .trim()
+    .is_empty()
     {
         return Err("tools/locks or an in-repo Cargo.lock has uncommitted changes".into());
     }
