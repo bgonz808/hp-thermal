@@ -1701,17 +1701,63 @@ fn gate_verdict(pr: &str, head: &str, wait: Duration) -> Result<Option<bool>, St
     }
 }
 
-/// Paths a lock-fix bless may change: the rebuilt tools' locks, TOOLS.lock, and their evidence.
-/// Anything else on the branch is reported, and makes the batch not auto-eligible.
+/// Every check run on exactly `head`: Some(true) once all completed as success, neutral or
+/// skipped; Some(false) once any completed otherwise; None if some were still running at `wait`.
+fn checks_verdict(head: &str, wait: Duration) -> Result<Option<bool>, String> {
+    let repo = gh(&[
+        "repo",
+        "view",
+        "--json",
+        "nameWithOwner",
+        "--jq",
+        ".nameWithOwner",
+    ])?;
+    let start = Instant::now();
+    loop {
+        let v = gh_json(&[
+            "api",
+            &format!(
+                "repos/{}/commits/{head}/check-runs?per_page=100",
+                repo.trim()
+            ),
+        ])?;
+        let runs: Vec<&Value> = v["check_runs"].as_array().into_iter().flatten().collect();
+        let failed = runs.iter().any(|r| {
+            s(r, &["status"]) == "completed"
+                && !matches!(
+                    s(r, &["conclusion"]).as_str(),
+                    "success" | "neutral" | "skipped"
+                )
+        });
+        if failed {
+            return Ok(Some(false));
+        }
+        if !runs.is_empty() && runs.iter().all(|r| s(r, &["status"]) == "completed") {
+            return Ok(Some(true));
+        }
+        if start.elapsed() > wait {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+/// Paths a lock-fix bless may change: the rebuilt tools' locks, TOOLS.lock, and their evidence;
+/// for an in-repo workspace (given as `@name`), only its own Cargo.lock. Anything else on the
+/// branch is reported, and makes the batch not auto-eligible.
 fn out_of_scope(changed: &str, tools: &[String]) -> Vec<String> {
     changed
         .split(['\0', '\n'])
         .filter(|p| !p.is_empty())
         .filter(|p| {
             *p != TOOLS_LOCK
-                && !tools.iter().any(|t| {
-                    *p == format!("tools/locks/{t}.lock")
-                        || p.starts_with(&format!("supply-chain/evidence/{t}/"))
+                && !tools.iter().any(|t| match t.strip_prefix('@') {
+                    // an in-repo workspace: only its own Cargo.lock
+                    Some(w) => *p == format!("{w}/Cargo.lock"),
+                    None => {
+                        *p == format!("tools/locks/{t}.lock")
+                            || p.starts_with(&format!("supply-chain/evidence/{t}/"))
+                    }
                 })
         })
         .map(str::to_string)
@@ -1811,15 +1857,39 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         .filter_map(|l| l.strip_prefix("tools/locks/")?.strip_suffix(".lock"))
         .map(str::to_string)
         .collect();
-    if tools.is_empty() {
-        return Err("the branch changes no tools/locks/*.lock: nothing to rebuild".into());
+    // In-repo workspaces (freeze::IN_REPO_WORKSPACES) whose Cargo.lock the branch changed: no
+    // producer or evidence stage; their judges are ci and vet, read below.
+    let ws_paths: Vec<String> = crate::freeze::IN_REPO_WORKSPACES
+        .iter()
+        .map(|w| {
+            crate::freeze::proposal_lock_path(w)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    let mut ws_args = vec![
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "origin/main...HEAD",
+        "--",
+    ];
+    ws_args.extend(ws_paths.iter().map(String::as_str));
+    let workspaces: Vec<String> = git(&ws_args)?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.split('/').next().map(str::to_string))
+        .collect();
+    if tools.is_empty() && workspaces.is_empty() {
+        return Err("the branch changes no tools/locks/*.lock and no in-repo Cargo.lock".into());
     }
     // The branch's locks must be exactly the run's verified proposal: a resumed branch is held to
     // what freeze-propose computed, not to whatever it carries now.
     let (_, proposed) = crate::freeze_apply::fetch_proposal(&o.run)?;
     let mut proposed_tools: Vec<String> = proposed.keys().cloned().collect();
     proposed_tools.sort();
-    let mut have = tools.clone();
+    let mut have: Vec<String> = tools.iter().chain(workspaces.iter()).cloned().collect();
     have.sort();
     if proposed_tools != have {
         return Err(format!(
@@ -1828,9 +1898,13 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         ));
     }
     for (t, text) in &proposed {
-        let rel = format!("tools/locks/{t}.lock");
-        if std::fs::read_to_string(&rel).map_err(|e| format!("{rel}: {e}"))? != *text {
-            return Err(format!("{rel} is not run {}'s proposed lock", o.run));
+        let rel = crate::freeze::proposal_lock_path(t);
+        if std::fs::read_to_string(&rel).map_err(|e| format!("{}: {e}", rel.display()))? != *text {
+            return Err(format!(
+                "{} is not run {}'s proposed lock",
+                rel.display(),
+                o.run
+            ));
         }
     }
     let tools_text = std::fs::read_to_string(TOOLS_LOCK).map_err(|e| e.to_string())?;
@@ -1862,6 +1936,7 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
     )?;
     println!("# PR #{pr}");
     let producer = match &o.producer_run {
+        _ if ctxs.is_empty() => String::new(),
         Some(id) => id.clone(),
         None => {
             require_pushed(&branch)?;
@@ -1872,11 +1947,15 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
     };
     // The producer's jobs deploy to the tools-publish environment, which waits for the
     // maintainer's approval: wait_run reports each held job.
-    let c = wait_run(&producer, o.producer_wait)?;
-    if c != "success" {
-        return Err(format!("producer run {producer} concluded `{c}`"));
-    }
-    let auditor = fetch_main_auditor()?;
+    let auditor = if ctxs.is_empty() {
+        None
+    } else {
+        let c = wait_run(&producer, o.producer_wait)?;
+        if c != "success" {
+            return Err(format!("producer run {producer} concluded `{c}`"));
+        }
+        Some(fetch_main_auditor()?)
+    };
     let reason = format!("freeze-apply of freeze-propose run {}", o.run);
     let provenance = format!(
         "frozen by freeze-propose run {} (#405), applied with freeze-apply",
@@ -1891,7 +1970,8 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
     push(&branch)?;
     for ctx in &ctxs {
         println!("## vuln: {} {}", ctx.tool, ctx.target);
-        stage_vuln(ctx, &auditor.exe, &provenance)?;
+        let exe = &auditor.as_ref().ok_or("no auditor")?.exe;
+        stage_vuln(ctx, exe, &provenance)?;
     }
     push(&branch)?;
     for ctx in &ctxs {
@@ -1917,15 +1997,42 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         body.push_str(&format!("### {} {}\n\n{b}\n", ctx.tool, ctx.target));
         outcomes.push(outcome);
     }
+    for w in &workspaces {
+        let rel = crate::freeze::proposal_lock_path(w);
+        let old = git(&[
+            "show",
+            &format!("origin/main:{}", rel.to_string_lossy().replace('\\', "/")),
+        ])
+        .unwrap_or_default();
+        let new = std::fs::read_to_string(&rel).map_err(|e| e.to_string())?;
+        titles.push(format!("{w} lock"));
+        body.push_str(&format!(
+            "### {w} (in-repo `{}`)\n\n{}\n\nJudged by ci and vet on this PR, not the tool gate.\n\n",
+            rel.display(),
+            crate::freeze_apply::lock_changes(&old, &new)
+                .iter()
+                .map(|c| format!("- {c}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
     let title = format!("bless: {}", titles.join("; "));
     push(&branch)?;
     let head = require_pushed(&branch)?;
-    println!("# waiting for the gate on PR #{pr} at {}", short(&head));
-    let gate = gate_verdict(&pr, &head, o.wait)?;
+    let gate = if ctxs.is_empty() {
+        None
+    } else {
+        println!("# waiting for the gate on PR #{pr} at {}", short(&head));
+        gate_verdict(&pr, &head, o.wait)?
+    };
+    println!("# waiting for every check on {}", short(&head));
+    let checks = checks_verdict(&head, o.wait)?;
     // Eligibility for an unattended landing: reported, never acted on.
     let mut moves = Vec::new();
-    for t in &tools {
-        let rel = format!("tools/locks/{t}.lock");
+    for t in tools.iter().chain(workspaces.iter()) {
+        let rel = crate::freeze::proposal_lock_path(t)
+            .to_string_lossy()
+            .replace('\\', "/");
         let old = git(&["show", &format!("origin/main:{rel}")]).unwrap_or_default();
         let new = std::fs::read_to_string(&rel).map_err(|e| e.to_string())?;
         moves.extend(lock_moves(t, &old, &new));
@@ -1950,7 +2057,15 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
     ])?
     .split('\0')
     .any(|l| l.ends_with("acks.jsonl"));
-    let mut why = auto_eligibility(&moves, &outcomes, gate, acks_changed);
+    // The tool gate judges the tools; every check on the head (ci, vet, scan, the gate itself)
+    // judges the whole batch. A workspace-only batch has no tool gate to wait for.
+    let verdict = match (ctxs.is_empty(), gate, checks) {
+        (true, _, c) => c,
+        (false, Some(true), Some(true)) => Some(true),
+        (false, Some(false), _) | (false, _, Some(false)) => Some(false),
+        _ => None,
+    };
+    let mut why = auto_eligibility(&moves, &outcomes, verdict, acks_changed);
     let changed_all = git(&[
         "diff",
         "--name-only",
@@ -1958,7 +2073,9 @@ fn stage_auto(o: &AutoOpts) -> Result<(), String> {
         "-z",
         "origin/main...HEAD",
     ])?;
-    for p in out_of_scope(&changed_all, &tools) {
+    let mut in_scope: Vec<String> = tools.clone();
+    in_scope.extend(workspaces.iter().map(|w| format!("@{w}")));
+    for p in out_of_scope(&changed_all, &in_scope) {
         why.push(format!("the branch changes {p}, outside a lock-fix bless"));
     }
     let main_tools = git(&["show", "origin/main:tools/TOOLS.lock"])?;
@@ -2147,6 +2264,15 @@ cargo-auditable  rust-secure-code/cargo-auditable  ccccccccccccccccccccccccccccc
         assert!(!acl.contains("(I)"), "no inherited entries: {acl}");
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn an_in_repo_workspace_may_change_only_its_own_lock() {
+        let ws = vec!["@xtask".to_string()];
+        assert_eq!(
+            out_of_scope("xtask/Cargo.lock\0xtask/Cargo.toml\0app/Cargo.lock\0", &ws),
+            ["xtask/Cargo.toml", "app/Cargo.lock"]
+        );
     }
 
     #[test]
