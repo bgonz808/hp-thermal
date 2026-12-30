@@ -421,12 +421,18 @@ fn ack_quality(v: &Value) -> Result<(), String> {
     // bytes; a mal ack binds to the engine AND its verdict string. Without those fields the
     // line is not a usable sign-off and is rejected (reported, never counted).
     match s(v, &["axis"]) {
-        axis @ ("caps" | "build") => {
-            let file = if axis == "caps" {
-                "caps.toml"
-            } else {
-                "build.jsonl"
+        // `vuln-set`: one review of a recorded advisory set (cargo_crates.rs, #267).
+        axis @ ("caps" | "build" | "vuln-set") => {
+            let file = match axis {
+                "caps" => "caps.toml",
+                "build" => "build.jsonl",
+                _ => "cargo-vuln.jsonl",
             };
+            if axis == "vuln-set" && s(v, &["status"]) != "reviewed" {
+                return Err(
+                    "vuln-set ack status must be `reviewed`: it signs a recorded set".into(),
+                );
+            }
             let h = s(v, &["evidence_sha256"]);
             if h.len() != 64
                 || !h

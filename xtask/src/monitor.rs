@@ -91,7 +91,7 @@ pub(crate) fn load_baseline(
 /// (id, package, version) — never a bare advisory id (#241 §6), so a second resident version
 /// of an already-known advisory registers as NEW rather than hiding inside "carried".
 /// Where cargo-audit keeps its clone of rustsec/advisory-db (its documented default).
-fn advisory_db_dir() -> PathBuf {
+pub(crate) fn advisory_db_dir() -> PathBuf {
     if let Some(h) = std::env::var_os("CARGO_HOME") {
         return PathBuf::from(h).join("advisory-db");
     }
@@ -103,7 +103,7 @@ fn advisory_db_dir() -> PathBuf {
 
 /// `now` must descend from `base` in the DB clone (equal passes). Unknown commits, a missing
 /// clone, or an unrelated history all fail: GONE is only meaningful against a newer DB (#251).
-fn db_descends(db_dir: &Path, base: &str, now: &str) -> Result<(), String> {
+pub(crate) fn db_descends(db_dir: &Path, base: &str, now: &str) -> Result<(), String> {
     let hex = |c: &str| c.len() >= 7 && c.chars().all(|ch| ch.is_ascii_hexdigit());
     if !hex(base) {
         return Err(format!(

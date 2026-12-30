@@ -27,7 +27,7 @@ pub const STD_DEPS_LOCK: &str = "app/target/std-deps.lock";
 
 /// A Package ID Spec as cargo prints it: `<kind>+<url>#<name>@<version>`, or `<kind>+<url>#<version>`
 /// when the name is the url's last segment.
-fn parse_pkg_id(id: &str) -> Result<(String, String, String), String> {
+pub(crate) fn parse_pkg_id(id: &str) -> Result<(String, String, String), String> {
     let (url, frag) = id
         .split_once('#')
         .ok_or_else(|| format!("unrecognized package id `{id}`"))?;
@@ -169,10 +169,19 @@ pub fn analyze(
 
 /// A Cargo.lock holding exactly `carried`, for `cargo audit --file`.
 pub fn render_lock(carried: &BTreeMap<(String, String), LockEntry>) -> String {
-    let mut s = String::from(
+    render_lock_with(
         "# std's crates.io dependencies compiled for the app (xtask std-deps, #386),\n\
-         # copied from the pinned toolchain's library/Cargo.lock.\nversion = 4\n",
-    );
+         # copied from the pinned toolchain's library/Cargo.lock.\n",
+        carried,
+    )
+}
+
+/// `render_lock` under another header comment (`#` lines, each ending in a newline).
+pub(crate) fn render_lock_with(
+    comment: &str,
+    carried: &BTreeMap<(String, String), LockEntry>,
+) -> String {
+    let mut s = format!("{comment}version = 4\n");
     for ((n, v), e) in carried {
         s.push_str(&format!(
             "\n[[package]]\nname = \"{n}\"\nversion = \"{v}\"\nsource = \"{}\"\nchecksum = \"{}\"\n",

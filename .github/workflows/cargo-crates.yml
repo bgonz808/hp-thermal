@@ -1,0 +1,69 @@
+name: cargo-crates (the pinned cargo's compiled crates vs advisories)
+# #267. The crates compiled into the pinned toolchain's cargo (gix, tar, curl, ...) publish
+# advisories under their own names, on neither list toolchain-advisories reads, and are in no
+# lock of ours. `xtask cargo-crates monitor` fetches cargo's source at the commit the installed
+# cargo reports, takes the unit graph of rust-lang/rust's dist build of it (--locked,
+# --features all-static; Windows and Linux targets; nothing compiled, no build script run), and
+# scans those crates with the blessed cargo-audit (RustSec), GitHub's advisory database
+# (reviewed and malware; RustSec lacks some, e.g. gix GHSA-q54r-jf2p-rfr2) and the crates.io
+# index (yanked).
+#
+# Rules: the pin's baseline (supply-chain/evidence/toolchain/<manifest sha256>/cargo-vuln.jsonl)
+# must carry a signed `vuln-set` review; its instances print as KNOWN. A new instance, an
+# absolute floor or a malware advisory fails, and so does anything the job cannot fetch or read.
+# Twice a week with the supply-chain monitor, and on PRs that change the toolchain pin, the
+# auditor pin, the baseline or this check. Read-only: contents:read, the default token, no
+# secrets.
+on:
+  schedule:
+    - cron: "17 6 * * 1,4"   # with supply-chain-monitor.yml
+  workflow_dispatch: {}
+  pull_request:
+    paths:
+      - tools/TOOLCHAIN.lock
+      - tools/TOOLS.lock
+      - supply-chain/evidence/toolchain/**
+      - supply-chain/policy/floors.json
+      - xtask/src/cargo_crates.rs
+      - .github/workflows/cargo-crates.yml
+permissions:
+  contents: read
+jobs:
+  cargo-crates:
+    # windows-2025: the blessed cargo-audit is the Windows build in TOOLS.lock (#221).
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # actions/checkout v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify MSVC toolchain authenticity (before anything compiles)
+        uses: ./.github/actions/verify-msvc
+
+      - name: Install the pinned toolchain (manifest-digest verified)
+        uses: ./.github/actions/install-toolchain
+
+      - name: Fetch + verify cargo-audit (digest-pinned, fail-closed)
+        id: tools
+        uses: ./.github/actions/fetch-tools
+        with:
+          token: ${{ github.token }}
+          target: windows-x86_64
+          only: cargo-audit
+          verify-attestations: "true"
+
+      - name: Negative control - the auditor must still detect a known-bad
+        shell: bash
+        env:
+          PINNED_TOOLS_DIR: ${{ steps.tools.outputs.tools-dir }}
+        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- canary --tool cargo-audit
+
+      - name: The pinned cargo's compiled crates vs RustSec, GitHub advisories and yanks
+        shell: bash
+        env:
+          PINNED_TOOLS_DIR: ${{ steps.tools.outputs.tools-dir }}
+          GH_TOKEN: ${{ github.token }}   # read-only: GitHub's public advisory database
+        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- cargo-crates monitor --src "$RUNNER_TEMP/cargo-src"

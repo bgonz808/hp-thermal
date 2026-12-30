@@ -25,6 +25,8 @@ mod allowances;
 mod auditable;
 mod canary;
 mod caps;
+/// `cargo-crates`: advisories against the crates compiled into the pinned toolchain's cargo (#267).
+mod cargo_crates;
 mod elf;
 mod provenance;
 mod toolchain;
@@ -118,6 +120,7 @@ fn main() {
         Some("canary") => canary::run(&args),
         Some("verify-hardening-flags") => hardening::run(&args),
         Some("toolchain-advisories") => toolchain::run(&args),
+        Some("cargo-crates") => cargo_crates::run(&args),
         Some("verify-toolchain-provenance") => provenance::run(&args),
         Some("verify-allowances") => allowances::run(&args),
         Some("gate") => gate::run(&args),
@@ -209,6 +212,9 @@ fn main() {
                 "  mal-acks --tool <t> --digest <sha256>  acked engines from the evidence lattice (#278)"
             );
             eprintln!("  verify-caps <EXE> [--manifest <p>]  per-binary caps manifest gate (#245)");
+            eprintln!(
+                "  cargo-crates <lock|record|monitor> --src <dir>  advisories in the crates compiled into the pinned cargo (#267)"
+            );
             eprintln!(
                 "  vsa-spike [--recover]    DEV #61: test the service under a virtual account (elevated)"
             );

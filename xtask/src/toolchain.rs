@@ -26,9 +26,9 @@
 //! installed cargo; release-numbered bounds with that cargo's `-V`. A range mixing the two, any
 //! other major, or a package name this file does not map is UNEVALUATED, never skipped.
 //!
-//! NOT COVERED HERE: advisories against crates the toolchain bundles (cargo's own Cargo.lock
-//! carries gix, tar, curl, ...). They publish under those crates' names in the global database,
-//! on neither list above, and need the bundled crate graph rather than a version range (#267).
+//! NOT COVERED HERE: advisories against the crates compiled into cargo (gix, tar, curl, ...).
+//! They publish under those crates' names, on neither list above; `cargo-crates`
+//! (cargo_crates.rs) checks them against the crate graph cargo is built from (#267).
 //!
 //! SEPARATION OF CONCERNS. The workflow performs the fetch and hands this command a file;
 //! this command performs no network I/O. That keeps least privilege legible (the job needs
@@ -313,7 +313,7 @@ pub fn parse_cargo_vv(text: &str) -> Result<(RustVer, String), String> {
 }
 
 /// The value of one `key value` line of tools/TOOLCHAIN.lock.
-fn lock_field(lock: &str, key: &str) -> Option<String> {
+pub(crate) fn lock_field(lock: &str, key: &str) -> Option<String> {
     lock.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .find_map(|l| {
@@ -326,7 +326,7 @@ fn lock_field(lock: &str, key: &str) -> Option<String> {
 ///
 /// Deliberately the PINNED channel rather than an ambient `rustc`: the question is what
 /// the build actually uses, and an ambient toolchain can differ from the committed pin.
-fn pinned_output(channel: &str, tool: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn pinned_output(channel: &str, tool: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new("rustup")
         .args(["run", channel, tool])
         .args(args)
@@ -353,6 +353,13 @@ fn resolve_version(channel: &str) -> Result<RustVer, String> {
     parse_ver(token).ok_or_else(|| format!("cannot parse rustc version {token:?}"))
 }
 
+/// The pinned cargo: its crate version, release version and full commit.
+pub(crate) struct PinnedCargo {
+    pub crate_ver: RustVer,
+    pub release: RustVer,
+    pub commit: String,
+}
+
 /// The pinned cargo's two version numbers. The crate version is read from the channel
 /// manifest only after the manifest's sha256 matches tools/TOOLCHAIN.lock (the reviewed
 /// commitment install-toolchain checked before installing) and the commit it names for cargo
@@ -362,6 +369,15 @@ fn resolve_cargo(
     manifest: &Path,
     lock: &Path,
 ) -> Result<(RustVer, RustVer), String> {
+    pinned_cargo(channel, manifest, lock).map(|c| (c.crate_ver, c.release))
+}
+
+/// `resolve_cargo`, with the installed cargo's full commit (`cargo -Vv`).
+pub(crate) fn pinned_cargo(
+    channel: &str,
+    manifest: &Path,
+    lock: &Path,
+) -> Result<PinnedCargo, String> {
     let lock_text = std::fs::read_to_string(lock)
         .map_err(|e| format!("cannot read {}: {e}", lock.display()))?;
     let want_channel = lock_field(&lock_text, "channel")
@@ -391,7 +407,11 @@ fn resolve_cargo(
             "installed cargo is commit {commit}, the pinned manifest names {short}"
         ));
     }
-    Ok((crate_ver, release))
+    Ok(PinnedCargo {
+        crate_ver,
+        release,
+        commit,
+    })
 }
 
 /// A GitHub advisory list from `path`, refusing anything but a non-empty array.
