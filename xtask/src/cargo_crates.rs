@@ -31,8 +31,9 @@
 //! settings required to be the defaults), GitHub's advisory database (every Rust advisory of
 //! types `reviewed` and `malware`, names and ranges matched here: GitHub's `affects` filter
 //! does not equate `-` and `_`; RustSec lacks some, e.g. gix GHSA-q54r-jf2p-rfr2), and the
-//! crates.io index for yanks. Each GitHub enumeration must return its sentinel advisory and at
-//! least as many advisories as the baseline's run saw. A reviewed GitHub advisory that a
+//! crates.io index for yanks. Each GitHub enumeration must return full pages, its sentinel
+//! advisory (the oldest, last), as many Rust entries as GraphQL counts before and after it, and
+//! at least as many advisories as the baseline's run saw. A reviewed GitHub advisory that a
 //! RustSec advisory for the same package and version lists as an alias is reported once, under
 //! the RustSec id; floors and malware are judged before that, on every advisory from both
 //! sources.
@@ -67,11 +68,12 @@ const GRAPH_RUSTFLAGS: &str = "--cfg=windows_raw_dylib";
 const EVIDENCE_DIR: &str = "supply-chain/evidence/toolchain";
 const RECORD: &str = "cargo-vuln.jsonl";
 const SCHEMA: &str = "hp-thermal/evidence-vuln/v1";
-/// Negative controls, one per GitHub enumeration, which must return it: a reviewed advisory
-/// standing since 2020 (time 0.1/0.2, CVE-2020-26235) and a malware advisory standing since
-/// 2022 (rustdecimal). Both are among the oldest, on the last pages GitHub sends.
-const SENTINEL_REVIEWED: &str = "GHSA-wcg3-cvx6-7396";
+/// Negative controls, one per GitHub enumeration, which must return it: the oldest-published
+/// advisory of each type, last in the order GitHub sends (hyper, 2021-07-12; rustdecimal,
+/// 2022-08-11), so a list cut short loses it.
+const SENTINEL_REVIEWED: &str = "GHSA-f3pg-qwvg-p99c";
 const SENTINEL_MALWARE: &str = "GHSA-7pwq-f4pq-78gm";
+const PAGE: usize = 100;
 /// cargo-audit's default informational kinds. A report whose settings differ was filtered by a
 /// config file (`$CARGO_HOME/audit.toml`), which this run did not write.
 const AUDIT_INFORMATIONAL: &[&str] = &["notice", "unmaintained", "unsound"];
@@ -921,7 +923,12 @@ pub fn ghsa_evaluate(
 fn ghsa_fetch(kind: &str) -> Result<Vec<Value>, String> {
     let o = Command::new("gh")
         .args(["api", "-X", "GET", "/advisories", "-f", "ecosystem=rust"])
-        .args(["-f", &format!("type={kind}"), "-f", "per_page=100"])
+        .args([
+            "-f",
+            &format!("type={kind}"),
+            "-f",
+            &format!("per_page={PAGE}"),
+        ])
         .args(["--paginate", "--slurp"])
         .stdin(Stdio::null())
         .output()
@@ -934,17 +941,84 @@ fn ghsa_fetch(kind: &str) -> Result<Vec<Value>, String> {
     }
     let pages: Value = serde_json::from_slice(&o.stdout)
         .map_err(|e| format!("gh api /advisories: not JSON ({e})"))?;
+    pages_flat(&pages)
+}
+
+/// The pages of one enumeration as one list. Every page but the last holds `PAGE`: a short page
+/// in the middle lost advisories on the way.
+pub fn pages_flat(pages: &Value) -> Result<Vec<Value>, String> {
     let pages = pages
         .as_array()
         .ok_or("gh api /advisories: expected an array of pages")?;
     let mut all = Vec::new();
-    for p in pages {
+    for (i, p) in pages.iter().enumerate() {
         let list = p
             .as_array()
             .ok_or("gh api /advisories: a page is not an array")?;
+        let last = i + 1 == pages.len();
+        if list.len() > PAGE || (!last && list.len() != PAGE) {
+            return Err(format!(
+                "gh api /advisories: page {} of {} holds {} advisories, expected {PAGE}",
+                i + 1,
+                pages.len(),
+                list.len()
+            ));
+        }
         all.extend(list.iter().cloned());
     }
     Ok(all)
+}
+
+/// GraphQL's count of Rust vulnerability entries (package and range pairs, withdrawn included)
+/// for one classification: an independent total for the REST enumeration.
+fn ghsa_total(classification: &str) -> Result<u64, String> {
+    let q = format!(
+        "{{ securityVulnerabilities(ecosystem: RUST, classifications: [{classification}], first: 1) {{ totalCount }} }}"
+    );
+    let o = Command::new("gh")
+        .args(["api", "graphql", "-f", &format!("query={q}")])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run gh: {e}"))?;
+    if !o.status.success() {
+        return Err(format!(
+            "gh api graphql ({classification} total) failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ));
+    }
+    let v: Value =
+        serde_json::from_slice(&o.stdout).map_err(|e| format!("gh api graphql: not JSON ({e})"))?;
+    v.pointer("/data/securityVulnerabilities/totalCount")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("gh api graphql: no totalCount in {v}"))
+}
+
+/// Rust vulnerability entries in a REST enumeration, to set against GraphQL's total.
+pub fn rust_entries(list: &[Value]) -> u64 {
+    let n = list
+        .iter()
+        .flat_map(|a| {
+            a.get("vulnerabilities")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter(|v| s(v, &["package", "ecosystem"]) == "rust")
+        .count();
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// The enumeration agrees with GraphQL's totals taken before and after it.
+pub fn totals_agree(kind: &str, before: u64, rest: u64, after: u64) -> Result<(), String> {
+    if before == rest && rest == after {
+        Ok(())
+    } else {
+        Err(format!(
+            "{kind}: GitHub's REST enumeration has {rest} Rust entries, GraphQL counted {before} \
+             before and {after} after: incomplete, or the database changed during the run; run \
+             again"
+        ))
+    }
 }
 
 /// An answer must carry its sentinel advisory, or it proves nothing.
@@ -981,12 +1055,15 @@ pub fn enumeration_complete(
 /// GitHub's reviewed and malware Rust advisories, evaluated against `scanned`.
 fn ghsa_scan(scanned: &BTreeSet<(String, String)>) -> Result<Ghsa, Vec<String>> {
     let mut list = Vec::new();
-    for (kind, sid) in [
-        ("reviewed", SENTINEL_REVIEWED),
-        ("malware", SENTINEL_MALWARE),
+    for (kind, class, sid) in [
+        ("reviewed", "GENERAL", SENTINEL_REVIEWED),
+        ("malware", "MALWARE", SENTINEL_MALWARE),
     ] {
+        let before = ghsa_total(class).map_err(|e| vec![e])?;
         let got = ghsa_fetch(kind).map_err(|e| vec![e])?;
+        let after = ghsa_total(class).map_err(|e| vec![e])?;
         has_sentinel(&got, sid).map_err(|e| vec![format!("{kind}: {e}")])?;
+        totals_agree(kind, before, rust_entries(&got), after).map_err(|e| vec![e])?;
         list.extend(got);
     }
     ghsa_evaluate(&list, scanned)
@@ -2102,10 +2179,10 @@ mod tests {
     #[test]
     fn a_github_answer_needs_its_sentinel_and_no_fewer_advisories() {
         let one = adv(
-            "GHSA-wcg3-cvx6-7396",
+            "GHSA-f3pg-qwvg-p99c",
             "reviewed",
             false,
-            &[("time", Some("< 0.2.23"))],
+            &[("hyper", Some("< 0.14.10"))],
         );
         assert!(has_sentinel(std::slice::from_ref(&one), SENTINEL_REVIEWED).is_ok());
         assert!(has_sentinel(&[], SENTINEL_REVIEWED).is_err());
@@ -2119,6 +2196,29 @@ mod tests {
         assert!(
             enumeration_complete(&m(1659, 33), &[("reviewed".to_string(), 1659)].into()).is_err()
         );
+        // pages: every one but the last is full
+        let page = |n: usize| Value::Array(vec![json!({}); n]);
+        assert_eq!(
+            pages_flat(&json!([page(100), page(100), page(59)]))
+                .unwrap()
+                .len(),
+            259
+        );
+        assert_eq!(pages_flat(&json!([page(33)])).unwrap().len(), 33);
+        assert!(pages_flat(&json!([page(100), page(99), page(59)])).is_err());
+        assert!(pages_flat(&json!([page(101)])).is_err());
+        assert!(pages_flat(&json!({"message": "rate limited"})).is_err());
+        // totals: REST must equal GraphQL before and after
+        let two = adv(
+            "GHSA-x",
+            "reviewed",
+            false,
+            &[("a", Some("< 1.0.0")), ("b", Some("< 1.0.0"))],
+        );
+        assert_eq!(rust_entries(&[one, two]), 3);
+        assert!(totals_agree("reviewed", 2589, 2589, 2589).is_ok());
+        assert!(totals_agree("reviewed", 2589, 2489, 2589).is_err());
+        assert!(totals_agree("reviewed", 2589, 2589, 2590).is_err());
     }
 
     fn audit_report(entries: Value, settings: Value, count: u64) -> Value {
