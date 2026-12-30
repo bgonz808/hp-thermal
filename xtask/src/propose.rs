@@ -41,7 +41,7 @@ use serde_json::Value;
 
 use crate::explore::{SOAK_DAYS, candidates_from_versions, fetch_versions, line_of, parse_ver};
 use crate::freeze::{Directive, check_target};
-use crate::gate::{Instance, parse_tools_lock, resolve_lock, run_audit};
+use crate::gate::{Instance, ToolLine, parse_tools_lock, resolve_lock, run_audit};
 use crate::toolchain::{parse_ver as parse_rust_ver, range_contains};
 
 /// One advisory instance together with the fix RustSec names for it: `patched` is a list of
@@ -314,14 +314,34 @@ pub fn run(args: &[String]) -> i32 {
     // Yanked versions from the crates.io index itself (yanked.rs), one cache for the run.
     let mut index = crate::yanked::Index::default();
 
-    for p in &pins {
+    // The TOOLS.lock tools, then the in-repo workspaces (freeze::IN_REPO_WORKSPACES): one soaked
+    // fix is proposed for all of them in the same run, so the batches land in lockstep.
+    let subjects: Vec<ToolLine> = pins
+        .iter()
+        .cloned()
+        .chain(crate::freeze::IN_REPO_WORKSPACES.iter().map(|w| ToolLine {
+            name: w.to_string(),
+            repo: "in-repo".into(),
+            rev: w.to_string(),
+            target: "in-repo".into(),
+            sha: String::new(),
+        }))
+        .collect();
+    for p in &subjects {
+        let workspace = crate::freeze::IN_REPO_WORKSPACES.contains(&p.name.as_str());
         // One lock per tool: a second target shares it.
         if !seen.insert(p.name.clone()) {
             continue;
         }
         let dest = tmp.join(format!("propose-{}.lock", p.name));
-        let (lock, lock_src) = match resolve_lock(&p.name, &p.repo, &p.rev, Some(&locks_dir), &dest)
-        {
+        let resolved = if workspace {
+            let l = crate::freeze::proposal_lock_path(&p.name);
+            let src = format!("in-repo {}", l.to_string_lossy().replace('\\', "/"));
+            Ok((l, src))
+        } else {
+            resolve_lock(&p.name, &p.repo, &p.rev, Some(&locks_dir), &dest)
+        };
+        let (lock, lock_src) = match resolved {
             Ok(v) => v,
             Err(e) => {
                 refusals.push(Refusal {
@@ -415,7 +435,7 @@ pub fn run(args: &[String]) -> i32 {
             refusals.push(Refusal {
                 tool: p.name.clone(),
                 reason: format!(
-                    "nothing fixable: no instance with a RustSec patched range, nothing yanked                      with a compatible successor (lock: {lock_src}){}",
+                    "nothing fixable: no instance with a RustSec patched range, nothing yanked with a compatible successor (lock: {lock_src}){}",
                     if yank_notes.is_empty() {
                         String::new()
                     } else {
@@ -428,7 +448,12 @@ pub fn run(args: &[String]) -> i32 {
         let mut directives: Vec<Directive> = Vec::new();
         let mut fixes: Vec<String> = Vec::new();
         let mut notes: Vec<String> = yank_notes;
-        let prior_versions = std::fs::read_to_string(locks_dir.join(format!("{}.lock", p.name)))
+        let prior_path = if workspace {
+            crate::freeze::proposal_lock_path(&p.name)
+        } else {
+            locks_dir.join(format!("{}.lock", p.name))
+        };
+        let prior_versions = std::fs::read_to_string(&prior_path)
             .map(|t| crate::freeze::lock_package_versions(&t))
             .unwrap_or_default();
         for ((pkg, cur), (reqs, ids)) in &groups {
@@ -486,19 +511,36 @@ pub fn run(args: &[String]) -> i32 {
         }
         // Tier-1 certificate: the existing freeze, with the strictly-better flag, atop the
         // frozen lock and the tool's patches exactly as the producer builds.
-        let mut fargs: Vec<String> = vec![
-            "--tool".into(),
-            p.name.clone(),
-            "--repo".into(),
-            p.repo.clone(),
-            "--rev".into(),
-            p.rev.clone(),
-            "--require-improvement".into(),
-            "--out-dir".into(),
-            locks_out.display().to_string(),
-        ];
+        let mut fargs: Vec<String> = if workspace {
+            // An in-repo workspace freezes against its own Cargo.lock: base and prior alike.
+            vec![
+                "--tool".into(),
+                p.name.clone(),
+                "--workspace".into(),
+                p.name.clone(),
+                "--base".into(),
+                lock.display().to_string(),
+                "--prior-lock".into(),
+                lock.display().to_string(),
+                "--require-improvement".into(),
+                "--out-dir".into(),
+                locks_out.display().to_string(),
+            ]
+        } else {
+            vec![
+                "--tool".into(),
+                p.name.clone(),
+                "--repo".into(),
+                p.repo.clone(),
+                "--rev".into(),
+                p.rev.clone(),
+                "--require-improvement".into(),
+                "--out-dir".into(),
+                locks_out.display().to_string(),
+            ]
+        };
         let frozen = locks_dir.join(format!("{}.lock", p.name));
-        if frozen.is_file() {
+        if !workspace && frozen.is_file() {
             fargs.push("--base".into());
             fargs.push(frozen.display().to_string());
             // Strictly better is measured against what we ship: the base IS the prior.
@@ -506,7 +548,7 @@ pub fn run(args: &[String]) -> i32 {
             fargs.push(frozen.display().to_string());
         }
         let patches = patches_dir.join(&p.name);
-        if patches.is_dir() {
+        if !workspace && patches.is_dir() {
             fargs.push("--patches".into());
             fargs.push(patches.display().to_string());
         }

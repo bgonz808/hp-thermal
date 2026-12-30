@@ -479,6 +479,39 @@ pub fn added_package_names(before: &BTreeSet<String>, after: &BTreeSet<String>) 
     after.difference(before).cloned().collect()
 }
 
+/// In-repo workspaces freeze-propose covers alongside the TOOLS.lock tools, so one soaked fix
+/// lands in the tools, the app and xtask in the same batch. Frozen with `--workspace <dir>`.
+pub const IN_REPO_WORKSPACES: &[&str] = &["app", "xtask"];
+
+/// Where a proposal's lock for `name` belongs: an in-repo workspace's own Cargo.lock, else the
+/// tool's frozen lock.
+pub fn proposal_lock_path(name: &str) -> PathBuf {
+    if IN_REPO_WORKSPACES.contains(&name) {
+        PathBuf::from(name).join("Cargo.lock")
+    } else {
+        PathBuf::from("tools/locks").join(format!("{name}.lock"))
+    }
+}
+
+/// Copy an in-repo workspace for freezing, without build output or VCS metadata.
+fn copy_workspace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)? {
+        let e = e?;
+        let name = e.file_name();
+        if name == "target" || name == ".git" {
+            continue;
+        }
+        let (from, to) = (e.path(), dst.join(&name));
+        if e.file_type()?.is_dir() {
+            copy_workspace(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
 /// One `[[package]]` entry in full. All four fields are its identity: the same name and version
 /// from another source, or with other bytes, is a different entry.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -781,6 +814,10 @@ pub fn run(args: &[String]) -> i32 {
     let mut tool = String::new();
     let mut repo = String::new();
     let mut rev = String::new();
+    // --workspace <dir>: freeze an IN-REPO workspace (IN_REPO_WORKSPACES) instead of cloning a
+    // pinned upstream rev. Its own Cargo.lock is the starting point; everything after the
+    // checkout is the same machinery.
+    let mut workspace: Option<PathBuf> = None;
     let mut directives: Vec<String> = Vec::new();
     let mut out_dir = PathBuf::from("tools/locks");
     let mut soak = crate::explore::SOAK_DAYS;
@@ -835,6 +872,7 @@ pub fn run(args: &[String]) -> i32 {
             "--tool" => tool = it.next().cloned().unwrap_or_default(),
             "--repo" => repo = it.next().cloned().unwrap_or_default(),
             "--rev" => rev = it.next().cloned().unwrap_or_default(),
+            "--workspace" => workspace = it.next().map(PathBuf::from),
             "--update" => {
                 if let Some(v) = it.next() {
                     directives.push(v.clone());
@@ -906,6 +944,19 @@ pub fn run(args: &[String]) -> i32 {
         );
         return 2;
     }
+    if workspace.is_some() && (patches.is_some() || !repo.is_empty() || !rev.is_empty()) {
+        eprintln!(
+            "freeze: --workspace freezes an in-repo workspace; it takes no --repo, --rev or --patches"
+        );
+        return 2;
+    }
+    if workspace.is_some() {
+        repo = "in-repo".into();
+        rev = workspace
+            .as_ref()
+            .map(|w| w.display().to_string())
+            .unwrap_or_default();
+    }
     if tool.is_empty()
         || repo.is_empty()
         || rev.is_empty()
@@ -966,22 +1017,30 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    // 2. Clone at the pinned rev.
+    // 2. Clone at the pinned rev, or copy the in-repo workspace.
     let work = std::env::temp_dir().join(format!("freeze-{tool}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
-    let url = format!("https://github.com/{repo}");
-    if let Err(e) = git(&["init", "-q", work.to_str().unwrap_or_default()], None)
-        .and_then(|_| git(&["remote", "add", "origin", &url], Some(&work)))
-        .and_then(|_| {
-            git(
-                &["fetch", "-q", "--depth", "1", "origin", &rev],
-                Some(&work),
-            )
-        })
-        .and_then(|_| git(&["checkout", "-q", "FETCH_HEAD"], Some(&work)))
-    {
-        eprintln!("freeze: {e}");
-        return 1;
+    if let Some(ws) = &workspace {
+        if let Err(e) = copy_workspace(ws, &work) {
+            eprintln!("freeze: cannot copy workspace {}: {e}", ws.display());
+            let _ = std::fs::remove_dir_all(&work);
+            return 1;
+        }
+    } else {
+        let url = format!("https://github.com/{repo}");
+        if let Err(e) = git(&["init", "-q", work.to_str().unwrap_or_default()], None)
+            .and_then(|_| git(&["remote", "add", "origin", &url], Some(&work)))
+            .and_then(|_| {
+                git(
+                    &["fetch", "-q", "--depth", "1", "origin", &rev],
+                    Some(&work),
+                )
+            })
+            .and_then(|_| git(&["checkout", "-q", "FETCH_HEAD"], Some(&work)))
+        {
+            eprintln!("freeze: {e}");
+            return 1;
+        }
     }
     let lock = work.join("Cargo.lock");
     if !lock.exists() {
@@ -1750,6 +1809,71 @@ mod tests {
             version: ver.into(),
             kind: "vulnerability".into(),
         }
+    }
+
+    #[test]
+    fn a_workspace_copy_leaves_build_output_and_vcs_behind() {
+        let root = std::env::temp_dir().join(format!("ws-copy-{}", std::process::id()));
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["src", "target/debug", ".git", ".cargo"] {
+            std::fs::create_dir_all(src.join(d)).unwrap();
+        }
+        for f in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "src/main.rs",
+            ".cargo/config.toml",
+            "target/debug/x.exe",
+            ".git/HEAD",
+        ] {
+            std::fs::write(src.join(f), b"x").unwrap();
+        }
+        copy_workspace(&src, &dst).unwrap();
+        for f in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "src/main.rs",
+            ".cargo/config.toml",
+        ] {
+            assert!(dst.join(f).is_file(), "{f} copied");
+        }
+        assert!(!dst.join("target").exists() && !dst.join(".git").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_workspace_freeze_takes_no_upstream_or_patches_and_maps_its_lock() {
+        let argv = |extra: &[&str]| -> Vec<String> {
+            [
+                "freeze",
+                "--tool",
+                "xtask",
+                "--workspace",
+                "xtask",
+                "--update",
+                "a=1.0.1",
+            ]
+            .iter()
+            .chain(extra)
+            .map(|s| s.to_string())
+            .collect()
+        };
+        assert_eq!(run(&argv(&["--repo", "o/r"])), 2);
+        assert_eq!(run(&argv(&["--rev", &"a".repeat(40)])), 2);
+        assert_eq!(run(&argv(&["--patches", "tools/patches/x"])), 2);
+        assert_eq!(
+            proposal_lock_path("app"),
+            PathBuf::from("app").join("Cargo.lock")
+        );
+        assert_eq!(
+            proposal_lock_path("xtask"),
+            PathBuf::from("xtask").join("Cargo.lock")
+        );
+        assert_eq!(
+            proposal_lock_path("cargo-vet"),
+            PathBuf::from("tools/locks").join("cargo-vet.lock")
+        );
     }
 
     fn rec(name: &str, version: &str, source: Option<&str>, sum: Option<&str>) -> LockRecord {
