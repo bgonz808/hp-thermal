@@ -143,9 +143,10 @@ pub(crate) fn tools_lock_problems(text: &str) -> Vec<String> {
     out
 }
 
-/// cargo-audit takes configuration from `.cargo/audit.toml` under its working directory, and an
-/// `ignore` there silences advisories. Every invocation therefore runs in a fresh, empty
-/// directory: nothing in the checkout configures the instrument. Two forms: `audit … --file
+/// cargo-audit takes configuration from `.cargo/audit.toml` under its working directory, else
+/// from `$CARGO_HOME/audit.toml`, and an `ignore` or `[database] url` there silences advisories
+/// or swaps the DB. Every invocation therefore runs in a fresh directory holding only an empty
+/// `.cargo/audit.toml`: neither the checkout nor the home directory configures the instrument. Two forms: `audit … --file
 /// <lock>` scans a copy of the lock made in that directory; `audit bin <path>…` scans binaries,
 /// named by absolute path. The directory is created here, never reused: one that already exists
 /// (left behind, or planted) is skipped.
@@ -175,6 +176,10 @@ pub(crate) fn audit_isolated(
             .map_err(|e| format!("{p}: {e}"))
     };
     let run = || -> Result<std::process::Output, String> {
+        let cfg = dir.join(".cargo");
+        std::fs::create_dir(&cfg)
+            .and_then(|()| std::fs::write(cfg.join("audit.toml"), ""))
+            .map_err(|e| format!("{}: {e}", cfg.display()))?;
         let argv = isolated_argv(args, &dir)?;
         // A program named by path is resolved before the working directory changes.
         let prog = if Path::new(program).components().count() > 1 {

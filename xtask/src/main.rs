@@ -213,7 +213,7 @@ fn main() {
             );
             eprintln!("  verify-caps <EXE> [--manifest <p>]  per-binary caps manifest gate (#245)");
             eprintln!(
-                "  cargo-crates <lock|record|monitor> --src <dir>  advisories in the crates compiled into the pinned cargo (#267)"
+                "  cargo-crates <lock|record|monitor> [--work-root <dir>]  advisories in the crates compiled into the pinned cargo (#267)"
             );
             eprintln!(
                 "  vsa-spike [--recover]    DEV #61: test the service under a virtual account (elevated)"
