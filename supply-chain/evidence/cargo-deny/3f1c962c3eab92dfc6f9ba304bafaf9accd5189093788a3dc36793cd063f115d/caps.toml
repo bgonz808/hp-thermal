@@ -1,5 +1,5 @@
 # caps evidence — cackle-generated inventory; the [api.*] sections ARE the instrument (#241 s5)
-# generated: 2026-12-30, cargo-acl v0.9.1 (87c159d397e9, digest+attestation verified), linux-native analysis, GitHub-hosted runner (caps-measure run 52669024210)
+# generated: 2026-12-30, cargo-acl v0.9.1 (87c159d397e9, digest+attestation verified), linux-native analysis, GitHub-hosted runner (caps-measure run 52675261013)
 # subject: cargo-deny @ EmbarkStudios/cargo-deny@bca0dde53651ee946720e4540b5ce2610bec8f06; frozen tools/locks/cargo-deny.lock sha256 b40fe7c3ed3c64b944c26262e7d6ff9740532f4d81d895e91c9b9206b3a362a8
 # sandbox: kind="Bubblewrap" during measurement (bubblewrap 0.11.1)
 # build_flags (as built, #387): [--locked,-p,cargo-deny] — the producer's flavor, no --all-targets; features and targets that do not ship are not inventoried
