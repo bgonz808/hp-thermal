@@ -963,14 +963,29 @@ fn stage_vuln(ctx: &Ctx, auditor: &Path, provenance: &str) -> Result<(), String>
             ));
         }
     }
+    let vdr = emit_vdr(ctx, &e.sha)?;
     ctx.commit(
-        &[&dir],
+        &[&dir, &vdr],
         &format!(
-            "candidate: {} {} vuln baseline (record-vuln, measured)",
+            "candidate: {} {} vuln baseline + VDR (record-vuln, measured)",
             ctx.tool,
             short(&e.sha)
         ),
     )
+}
+
+/// The CycloneDX VDR beside the record (#396). supply-chain.yml requires one for every pinned
+/// digest and regenerates it to compare, so it is written from the evidence by the stage that
+/// measures, and rewritten by `summary` once statements or reach records land after it.
+fn emit_vdr(ctx: &Ctx, digest: &str) -> Result<PathBuf, String> {
+    let args: Vec<String> = ["vdr", "emit", "--product", &ctx.tool, "--digest", digest]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    if crate::vdr::run(&args) != 0 {
+        return Err("vdr emit failed".into());
+    }
+    Ok(ctx.read_dir(digest)?.join("vdr.cdx.json"))
 }
 
 fn stage_caps(
@@ -1124,6 +1139,14 @@ fn stage_mal(
 }
 
 fn stage_summary(ctx: &Ctx, pr: Option<&str>) -> Result<(), String> {
+    let e = ctx.entry()?;
+    if e.sha != ZERO && ctx.read_dir(&e.sha)?.join("vuln.jsonl").is_file() {
+        let vdr = emit_vdr(ctx, &e.sha)?;
+        ctx.commit(
+            &[&vdr],
+            &format!("candidate: {} {} VDR (vdr emit)", ctx.tool, short(&e.sha)),
+        )?;
+    }
     let (title, body, _) = summary_text(ctx)?;
     println!("{title}\n\n{body}");
     if let Some(n) = pr {
