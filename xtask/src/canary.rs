@@ -42,6 +42,9 @@ struct Canary {
     expect_marker: &'static str,
     /// Why this fixture is a DURABLE negative control.
     rationale: &'static str,
+    /// Run with a `CARGO_HOME` whose audit.toml ignores the marker, reading the DB the earlier
+    /// runs fetched (`{db}`, no fetch): detection must not depend on the home directory.
+    hostile_home: bool,
 }
 
 const CANARIES: &[Canary] = &[
@@ -60,6 +63,7 @@ const CANARIES: &[Canary] = &[
         // instance-tuple discipline the gate uses (#241).
         expect_marker: "RUSTSEC-2018-0006",
         rationale: "yaml-rust 0.4.0: a real vulnerability rather than an unmaintained notice; patched in 0.4.1 so the tuple can never become clean; and no os restriction that a Windows-targeted scan could legitimately filter out",
+        hostile_home: false,
     },
     Canary {
         tool: "cargo-audit",
@@ -69,6 +73,15 @@ const CANARIES: &[Canary] = &[
         fixture: "supply-chain/canaries/vuln-audit-flat.lock",
         expect_marker: "RUSTSEC-2018-0006",
         rationale: "the vuln-audit.lock tuple in the rootless, edgeless shape std-deps emits; the release gate and the daily monitor scan that shape",
+        hostile_home: false,
+    },
+    Canary {
+        tool: "cargo-audit",
+        args: &["audit", "--file", "{fixture}", "--db", "{db}", "--no-fetch"],
+        fixture: "supply-chain/canaries/vuln-audit.lock",
+        expect_marker: "RUSTSEC-2018-0006",
+        rationale: "the vuln-audit.lock tuple with $CARGO_HOME/audit.toml ignoring it: the isolated directory's empty .cargo/audit.toml must take precedence (gate::audit_isolated)",
+        hostile_home: true,
     },
 ];
 
@@ -105,6 +118,25 @@ fn tool_path(dir: Option<&Path>, tool: &str) -> String {
             .to_string(),
         None => tool.to_string(),
     }
+}
+
+/// A new `CARGO_HOME` whose audit.toml ignores `marker`.
+fn hostile_home(marker: &str) -> Result<PathBuf, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let home =
+        std::env::temp_dir().join(format!("xtask-canary-home-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&home)
+        .and_then(|()| {
+            std::fs::write(
+                home.join("audit.toml"),
+                format!("[advisories]\nignore = [\"{marker}\"]\n"),
+            )
+        })
+        .map_err(|e| format!("{}: {e}", home.display()))?;
+    Ok(home)
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -148,14 +180,28 @@ pub fn run(args: &[String]) -> i32 {
     let mut failures = 0;
     for c in selected {
         let prog = tool_path(dir.as_deref(), c.tool);
+        let db = crate::monitor::advisory_db_dir();
         let argv: Vec<String> = c
             .args
             .iter()
-            .map(|a| a.replace("{fixture}", c.fixture))
+            .map(|a| {
+                a.replace("{fixture}", c.fixture)
+                    .replace("{db}", &db.to_string_lossy())
+            })
             .collect();
         // cargo-audit runs isolated from the checkout's configuration (gate::audit_isolated):
         // an `ignore` in a committed `.cargo/audit.toml` must not decide whether it detects.
-        let run = if argv.first().map(String::as_str) == Some("audit") {
+        let run = if c.hostile_home {
+            hostile_home(c.expect_marker).and_then(|home| {
+                let out = crate::gate::audit_isolated_env(
+                    &prog,
+                    &argv,
+                    &[("CARGO_HOME", home.as_path())],
+                );
+                let _ = std::fs::remove_dir_all(&home);
+                out
+            })
+        } else if argv.first().map(String::as_str) == Some("audit") {
             crate::gate::audit_isolated(&prog, &argv)
         } else {
             Command::new(&prog)

@@ -140,6 +140,44 @@ pub fn header(m: &Measured<'_>, audit: &Value) -> Result<Value, String> {
     }))
 }
 
+/// The auditor's sha256 and version, measured, refusing unless the digest is the `cargo-audit`
+/// blessed in TOOLS.lock: a record names the instrument that actually ran. The path must be
+/// absolute: a bare name is run from PATH, not from the file measured here.
+pub(crate) fn measure_auditor(
+    auditor: &Path,
+    tools_lock: &Path,
+) -> Result<(String, String), String> {
+    if !auditor.is_absolute() {
+        return Err(format!(
+            "REFUSED — auditor {} is not an absolute path: the file measured must be the file run",
+            auditor.display()
+        ));
+    }
+    let bytes = std::fs::read(auditor).map_err(|e| format!("{}: {e}", auditor.display()))?;
+    let scanner_digest = crate::sha256::sha256_hex(&bytes);
+    let pins = std::fs::read_to_string(tools_lock)
+        .map(|t| parse_tools_lock(&t))
+        .map_err(|e| format!("{}: {e}", tools_lock.display()))?;
+    let blessed: Vec<&str> = pins
+        .iter()
+        .filter(|p| p.name == "cargo-audit")
+        .map(|p| p.sha.as_str())
+        .collect();
+    if !blessed.contains(&scanner_digest.as_str()) {
+        return Err(format!(
+            "REFUSED — {} has sha256 {scanner_digest}, which is not the blessed cargo-audit in {} ({}). Fetch the frontier auditor from the tools store; a baseline must name the instrument that actually ran.",
+            auditor.display(),
+            tools_lock.display(),
+            if blessed.is_empty() {
+                "no entry".to_string()
+            } else {
+                blessed.join(", ")
+            }
+        ));
+    }
+    Ok((scanner_digest, auditor_version(auditor)?))
+}
+
 pub fn run(args: &[String]) -> i32 {
     let mut tool = String::new();
     let mut digest = String::new();
@@ -180,40 +218,7 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     // 1. The instrument's identity is MEASURED and must be the blessed frontier auditor.
-    let bytes = match std::fs::read(&auditor) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("record-vuln: {}: {e}", auditor.display());
-            return 1;
-        }
-    };
-    let scanner_digest = crate::sha256::sha256_hex(&bytes);
-    let pins = match std::fs::read_to_string(&tools_lock) {
-        Ok(t) => parse_tools_lock(&t),
-        Err(e) => {
-            eprintln!("record-vuln: {}: {e}", tools_lock.display());
-            return 1;
-        }
-    };
-    let blessed: Vec<&str> = pins
-        .iter()
-        .filter(|p| p.name == "cargo-audit")
-        .map(|p| p.sha.as_str())
-        .collect();
-    if !blessed.contains(&scanner_digest.as_str()) {
-        eprintln!(
-            "record-vuln: REFUSED — {} has sha256 {scanner_digest}, which is not the blessed cargo-audit in {} ({}). Fetch the frontier auditor from the tools store; a baseline must name the instrument that actually ran.",
-            auditor.display(),
-            tools_lock.display(),
-            if blessed.is_empty() {
-                "no entry".to_string()
-            } else {
-                blessed.join(", ")
-            }
-        );
-        return 1;
-    }
-    let scanner_version = match auditor_version(&auditor) {
+    let (scanner_digest, scanner_version) = match measure_auditor(&auditor, &tools_lock) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("record-vuln: {e}");
@@ -325,6 +330,15 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_auditor_is_refused_before_it_is_read() {
+        let lock = Path::new("does-not-exist.lock");
+        for p in ["cargo-audit.exe", "cargo-audit", "./cargo-audit.exe", ""] {
+            let e = measure_auditor(Path::new(p), lock).unwrap_err();
+            assert!(e.contains("not an absolute path"), "{p:?}: {e}");
+        }
+    }
 
     #[test]
     fn header_is_built_from_measured_facts_and_refuses_a_db_less_report() {

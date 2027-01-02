@@ -295,6 +295,9 @@ jobs:
   # crate version from the channel manifest, after checking its sha256 against TOOLCHAIN.lock
   # and its cargo commit against the installed cargo.
   #
+  # The crates compiled INTO cargo (gix, tar, curl, ...) publish under their own names, on
+  # neither list: cargo-crates.yml checks them, on this schedule and on toolchain bumps.
+  #
   # LEAST PRIVILEGE: contents:read, the default GITHUB_TOKEN, no secrets. The advisory endpoints
   # and the manifest are public read-only data; nothing here can write anywhere.
   #

@@ -318,3 +318,17 @@ revisions are anchored as `vdr.v<version>.sigstore.jsonl`: signed by `release-vd
 `refs/heads/main`, dispatched, logged after the release was published, one serial. Each
 bundle carries its Rekor inclusion proof, so the record checks against the public log without
 GitHub's attestation store. Anchors are never replaced.
+
+`toolchain/` holds the pinned toolchain's records, keyed by the channel manifest's sha256 in
+tools/TOOLCHAIN.lock. `<sha256>/cargo-vuln.jsonl` is the advisory set of the crates compiled
+into that toolchain's cargo, std's crates.io dependencies, and cargo's and std's path crates
+(`cargo xtask cargo-crates record`, #267). Line 1 names the cargo (version, commit), the
+scanned set (targets, features, rustflags, graph host, counts, path crates, sha256 of the
+scanned lock) and both instruments: cargo-audit with its DB commit, and GitHub's advisory
+database with the number of Rust advisories it returned per type, which a later run may not
+undercut. Each further line is an instance tuple with its `source` (`rustsec`, `github`,
+`crates.io index`). One `vuln-set` ack in `toolchain/acks.jsonl` signs it: `status: reviewed`,
+`product.digest` the manifest sha256, `evidence_sha256` the sha256 of the file. It covers those
+bytes for that pin only; a re-recorded file needs a new signature. The `cargo-crates` workflow
+prints the signed instances as KNOWN and fails on any other, on an absolute floor and on
+malware.

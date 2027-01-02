@@ -79,9 +79,11 @@ jobs:
         run: |
           set -euo pipefail
           # Run outside the checkout, on copies: cargo-audit reads `.cargo/audit.toml` from its
-          # working directory, and a committed `ignore` there would silence findings.
+          # working directory, else `$CARGO_HOME/audit.toml`, and an `ignore` there would silence
+          # findings. The empty one here masks both (gate::audit_isolated does the same).
           iso="$RUNNER_TEMP/audit-isolated"
-          rm -rf "$iso"; mkdir -p "$iso"
+          rm -rf "$iso"; mkdir -p "$iso/.cargo"
+          : > "$iso/.cargo/audit.toml"
           cp app/Cargo.lock "$iso/app.lock"
           cp app/target/std-deps.lock "$iso/std-deps.lock"
           cd "$iso"

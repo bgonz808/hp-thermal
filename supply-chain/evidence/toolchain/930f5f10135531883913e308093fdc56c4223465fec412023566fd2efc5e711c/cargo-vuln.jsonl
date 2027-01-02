@@ -1,0 +1,30 @@
+{"github":{"advisories":157,"enumerated":{"malware":33,"reviewed":1659},"reportedUnderRustsec":[],"types":["reviewed","malware"],"uri":"https://api.github.com/advisories"},"scanFinishedOn":"2026-12-30","scanned":{"cargoCrates":317,"cargoLockPackages":527,"features":["all-static"],"graphHost":"x86_64-pc-windows-msvc","inTree":["cargo-credential@0.4.11","cargo-credential-libsecret@0.5.12","cargo-credential-wincred@0.4.27","cargo-platform@0.3.3","cargo-util@0.3.0","cargo-util-schemas@0.16.0","cargo-util-terminal@0.1.4","compiler_builtins@0.1.160","crates-io@0.41.4","rustc-std-workspace-alloc@1.99.0","rustc-std-workspace-core@1.99.0","rustc-std-workspace-std@1.99.0","rustfix@0.9.8","std_detect@0.1.5","windows-sys@0.61.100"],"lockSha256":"42251010ec4eefde7e2dd5c33e5792ff9dfd80f11d146a3f9a7dbf490cecc0d7","locked":true,"rustflags":"--cfg=windows_raw_dylib","stdCrates":31,"targets":["x86_64-pc-windows-msvc","x86_64-unknown-linux-gnu"]},"scanner":{"db":{"lastUpdate":"2026-12-30T13:50:10+01:00","uri":"github.com/rustsec/advisory-db","version":"3231c6234257742c4c9db43aa07cf9eaad7f9279"},"digest":"848947084d7746511b2d6ab67ec0130cc5e2dbfec7b7568c1bb1254ec8e405ba","uri":"github.com/rustsec/rustsec#cargo-audit","version":"0.22.2"},"schema":"hp-thermal/evidence-vuln/v1","subject":{"commit":"29c5daa1afc262323364e039bb70c83372cc702c","name":"cargo","toolchain":{"channel":"nightly-2026-10-09","manifestSha256":"930f5f10135531883913e308093fdc56c4223465fec412023566fd2efc5e711c"},"version":"0.102.0"}}
+{"aliases":[],"id":"GHSA-q54r-jf2p-rfr2","kind":"vulnerability","package":"gix","source":"github","version":"0.85.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0247","kind":"unmaintained","package":"bitmaps","source":"rustsec","version":"2.1.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0250","kind":"unmaintained","package":"im-rc","source":"rustsec","version":"15.1.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0251","kind":"unmaintained","package":"sized-chunks","source":"rustsec","version":"0.6.5"}
+{"aliases":[],"id":"RUSTSEC-2026-0255","kind":"unsound","package":"sized-chunks","source":"rustsec","version":"0.6.5"}
+{"aliases":[],"id":"RUSTSEC-2026-0306","kind":"unsound","package":"faster-hex","source":"rustsec","version":"0.10.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0385","kind":"vulnerability","package":"ctutils","source":"rustsec","version":"0.4.2"}
+{"aliases":["GHSA-8p3x-q3q3-q3v5"],"id":"RUSTSEC-2026-0418","kind":"vulnerability","package":"libz-sys","source":"rustsec","version":"1.1.29"}
+{"aliases":["CVE-2026-119375","GHSA-72w2-rjgg-q729"],"id":"RUSTSEC-2026-0459","kind":"vulnerability","package":"libsqlite3-sys","source":"rustsec","version":"0.38.1"}
+{"aliases":["GHSA-jh2m-fhpj-3vr7"],"id":"RUSTSEC-2026-0486","kind":"unsound","package":"rustix","source":"rustsec","version":"1.1.4"}
+{"aliases":["CVE-2026-85091"],"id":"RUSTSEC-2026-0544","kind":"vulnerability","package":"libz-sys","source":"rustsec","version":"1.1.29"}
+{"aliases":[],"id":"RUSTSEC-2026-0574","kind":"unsound","package":"heapless","source":"rustsec","version":"0.8.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0575","kind":"unsound","package":"heapless","source":"rustsec","version":"0.8.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0576","kind":"unsound","package":"heapless","source":"rustsec","version":"0.8.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0577","kind":"unsound","package":"heapless","source":"rustsec","version":"0.8.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0578","kind":"unsound","package":"heapless","source":"rustsec","version":"0.8.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0579","kind":"unsound","package":"heapless","source":"rustsec","version":"0.8.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0580","kind":"unsound","package":"heapless","source":"rustsec","version":"0.8.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0581","kind":"unsound","package":"heapless","source":"rustsec","version":"0.8.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0582","kind":"unsound","package":"heapless","source":"rustsec","version":"0.8.0"}
+{"aliases":["GHSA-hrj5-67jp-wqp9"],"id":"RUSTSEC-2026-0592","kind":"vulnerability","package":"url","source":"rustsec","version":"2.5.8"}
+{"aliases":[],"id":"RUSTSEC-2026-0649","kind":"vulnerability","package":"serde_json","source":"rustsec","version":"1.0.150"}
+{"aliases":[],"id":"RUSTSEC-2026-0650","kind":"vulnerability","package":"serde_json","source":"rustsec","version":"1.0.150"}
+{"aliases":[],"id":"RUSTSEC-2026-0659","kind":"vulnerability","package":"serde_json","source":"rustsec","version":"1.0.150"}
+{"aliases":[],"id":"RUSTSEC-2026-0706","kind":"unsound","package":"git2","source":"rustsec","version":"0.21.0"}
+{"aliases":[],"id":"RUSTSEC-2026-0731","kind":"unsound","package":"libgit2-sys","source":"rustsec","version":"0.18.7+1.9.6"}
+{"aliases":[],"id":"yanked","kind":"yanked","package":"chacha20","source":"crates.io index","version":"0.10.1"}
+{"aliases":[],"id":"yanked","kind":"yanked","package":"libssh2-sys","source":"crates.io index","version":"0.3.2"}
+{"aliases":[],"id":"yanked","kind":"yanked","package":"pin-project-lite","source":"crates.io index","version":"0.2.17"}
