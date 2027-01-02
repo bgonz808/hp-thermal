@@ -5,7 +5,10 @@ name: deps-audit (scheduled advisory monitor)
 #   * app/Cargo.lock;
 #   * std's crates.io dependencies compiled in via build-std (#386), listed from cargo's unit
 #     graph and the pinned toolchain's library/Cargo.lock (`xtask std-deps`). They are in neither
-#     app/Cargo.lock nor the exe's `.dep-v0`, so no other scan sees them.
+#     app/Cargo.lock nor the exe's `.dep-v0`, so no other scan sees them;
+#   * yanked versions in those two and in xtask/Cargo.lock, read from the crates.io index
+#     (`xtask yanked-check`, xtask/src/yanked.rs): cargo-audit's yanked report is not complete
+#     enough to rely on, and osv-scanner does not check yanks at all.
 # The auditor is the digest-pinned cargo-audit from TOOLS.lock (#221). Read-only and
 # notice-by-failure, like supply-chain-monitor.yml: a finding fails the run and the scheduled-
 # failure notification is the alert. (Before: rustsec/audit-check, which ran `cargo install
@@ -86,3 +89,10 @@ jobs:
           "$TOOLS_DIR/cargo-audit.exe" audit --file app.lock || rc=1
           "$TOOLS_DIR/cargo-audit.exe" audit --file std-deps.lock || rc=1
           exit "$rc"
+
+      # Runs even when the audit above found something, so one run reports both axes. A lookup
+      # that fails, or a lock with no crates.io entries, is UNEVALUATED and fails the run.
+      - name: Yanked versions (crates.io index; app, std's compiled dependencies, xtask)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- yanked-check app/Cargo.lock app/target/std-deps.lock xtask/Cargo.lock
