@@ -121,6 +121,15 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
+    // An empty directory is no directory. In CI a canary of a PATH tool proves nothing about the
+    // pinned one, so it refuses (gate::resolve_tool holds the same rule for the tool steps).
+    dir = dir.filter(|d| !d.as_os_str().is_empty());
+    if dir.is_none() && std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true") {
+        eprintln!(
+            "canary: PINNED_TOOLS_DIR / --tools-dir is unset or empty; CI canaries only the digest-pinned tools"
+        );
+        return 2;
+    }
 
     let selected: Vec<&Canary> = CANARIES
         .iter()
