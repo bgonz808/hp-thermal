@@ -282,20 +282,27 @@ jobs:
   # appear in none -- so until this job existed the vuln axis was BLIND to the toolchain, not
   # clean. That is not hypothetical: CVE-2024-24576 (BatBadBut) is CVSS 10.0 critical.
   #
-  # SOURCE OF RECORD is GitHub Security Advisories on rust-lang/rust. The RustSec advisory-db
-  # we already fetch does ship a rust/ tree and is NOT usable as the primary source: measured
-  # 2026-08-24 its newest entry is dated 2022-01-16 while the database itself was current, and
-  # it is missing CVE-2024-24576, CVE-2024-43402 and CVE-2025-11233 entirely. A source stale in
+  # SOURCES OF RECORD are GitHub Security Advisories on rust-lang/rust AND rust-lang/cargo.
+  # cargo publishes its own and does not mirror them: CVE-2026-5222/5223 (2026-05-25) are on
+  # cargo's list only, so a rust-only fetch never saw them. The RustSec advisory-db we already
+  # fetch does ship a rust/ tree and is NOT usable as the primary source: measured 2026-08-24
+  # its newest entry is dated 2022-01-16 while the database itself was current, and it is
+  # missing CVE-2024-24576, CVE-2024-43402 and CVE-2025-11233 entirely. A source stale in
   # exactly the region of interest produces the most dangerous output available: a confident
   # "no advisories".
   #
-  # LEAST PRIVILEGE: contents:read, the default GITHUB_TOKEN, no secrets. The advisory endpoint
-  # is public read-only data; nothing here can write anywhere.
+  # cargo's ranges are in the cargo CRATE's numbering (0.x) or Rust's (1.x). xtask reads the
+  # crate version from the channel manifest, after checking its sha256 against TOOLCHAIN.lock
+  # and its cargo commit against the installed cargo.
   #
-  # AVAILABILITY IS PART OF THE CONTRACT: the fetch is checked for HTTP success AND for a
-  # non-empty array, and xtask independently refuses an empty set. rust-lang/rust has published
-  # advisories, so zero can only mean the fetch failed, was rate-limited, or the API shape
-  # changed -- each of which must read as "cannot say", never "clean".
+  # LEAST PRIVILEGE: contents:read, the default GITHUB_TOKEN, no secrets. The advisory endpoints
+  # and the manifest are public read-only data; nothing here can write anywhere.
+  #
+  # AVAILABILITY IS PART OF THE CONTRACT: each fetch is checked for HTTP success, for a
+  # non-empty array, and for a short page (a full page of 100 may be truncated), and xtask
+  # independently refuses an empty set. Both repositories have published advisories, so zero
+  # can only mean the fetch failed, was rate-limited, or the API shape changed -- each of which
+  # must read as "cannot say", never "clean".
   toolchain-advisories:
     runs-on: ubuntu-24.04
     permissions:
@@ -309,25 +316,40 @@ jobs:
       - name: Install the PINNED toolchain (the one under evaluation; manifest-digest verified)
         uses: ./.github/actions/install-toolchain
 
-      - name: Fetch advisories (fail-closed on transport OR emptiness)
+      - name: Fetch advisories and the channel manifest (fail-closed on transport, emptiness, truncation)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api 'repos/rust-lang/rust/security-advisories?per_page=100' > rust-advisories.json
-          n=$(jq 'length' rust-advisories.json)
-          echo "fetched $n advisories"
-          # Availability check, not a formality: an empty or malformed response must never
-          # reach the evaluator as if it were a clean bill of health.
-          if ! jq -e 'type == "array" and length > 0' rust-advisories.json > /dev/null; then
-            echo "::error::advisory fetch returned no usable array - treating as FAILURE, not all-clear"
-            exit 1
-          fi
+          for repo in rust cargo; do
+            gh api "repos/rust-lang/$repo/security-advisories?per_page=100" > "$repo-advisories.json"
+            # Availability check, not a formality: an empty or malformed response must never
+            # reach the evaluator as if it were a clean bill of health.
+            if ! jq -e 'type == "array" and length > 0' "$repo-advisories.json" > /dev/null; then
+              echo "::error::rust-lang/$repo advisory fetch returned no usable array - treating as FAILURE, not all-clear"
+              exit 1
+            fi
+            n=$(jq 'length' "$repo-advisories.json")
+            echo "rust-lang/$repo: fetched $n advisories"
+            if [ "$n" -ge 100 ]; then
+              echo "::error::rust-lang/$repo returned a full page of $n; later pages are unread, so the set may be truncated"
+              exit 1
+            fi
+          done
+          url=$(awk '$1=="manifest-url"{print $2; exit}' tools/TOOLCHAIN.lock)
+          case "$url" in
+            https://static.rust-lang.org/dist/*) : ;;
+            *) echo "::error::TOOLCHAIN.lock manifest-url '$url' is not on static.rust-lang.org/dist"; exit 1 ;;
+          esac
+          curl -sSfL --max-time 120 "$url" -o channel-manifest.toml
 
       - name: Evaluate the pinned toolchain against them
         shell: bash
-        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- toolchain-advisories --advisories rust-advisories.json
+        run: >-
+          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- toolchain-advisories
+          --advisories rust-advisories.json --cargo-advisories cargo-advisories.json
+          --manifest channel-manifest.toml
 
   pin-staleness:
     runs-on: ubuntu-24.04
