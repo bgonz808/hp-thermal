@@ -25,6 +25,8 @@ mod allowances;
 mod auditable;
 mod canary;
 mod caps;
+/// `cargo-crates`: advisories against the crates compiled into the pinned toolchain's cargo (#267).
+mod cargo_crates;
 mod elf;
 mod provenance;
 mod toolchain;
@@ -118,6 +120,7 @@ fn main() {
         Some("canary") => canary::run(&args),
         Some("verify-hardening-flags") => hardening::run(&args),
         Some("toolchain-advisories") => toolchain::run(&args),
+        Some("cargo-crates") => cargo_crates::run(&args),
         Some("verify-toolchain-provenance") => provenance::run(&args),
         Some("verify-allowances") => allowances::run(&args),
         Some("gate") => gate::run(&args),
@@ -209,6 +212,9 @@ fn main() {
                 "  mal-acks --tool <t> --digest <sha256>  acked engines from the evidence lattice (#278)"
             );
             eprintln!("  verify-caps <EXE> [--manifest <p>]  per-binary caps manifest gate (#245)");
+            eprintln!(
+                "  cargo-crates <lock|record|monitor> [--work-root <dir>]  advisories in the crates compiled into the pinned cargo (#267)"
+            );
             eprintln!(
                 "  vsa-spike [--recover]    DEV #61: test the service under a virtual account (elevated)"
             );
@@ -619,17 +625,18 @@ fn ci_source_checks() -> bool {
 /// is invoked by ABSOLUTE PATH — no PATH lookup, nothing shadowable. The argv is identical
 /// either way: cargo itself executes `cargo-<sub>` with the subcommand name as argv[1], so
 /// the same args slice works for both (verified against the pinned exes for deny/auditable/
-/// audit). Unset (local dev): fall back to `cargo <sub>` resolution.
+/// audit). Unset: CI refuses; local dev falls back to `cargo <sub>`, flagged
+/// (`gate::resolve_tool`).
 fn cargo_tool_step(desc: &str, cwd: &str, args: &[&str]) -> bool {
     if args.first() == Some(&"audit") {
         return audit_step(desc, cwd, args);
     }
-    match std::env::var("PINNED_TOOLS_DIR") {
-        Ok(dir) => {
-            let exe = format!("{dir}/cargo-{}{}", args[0], std::env::consts::EXE_SUFFIX);
-            step(desc, cwd, &exe, args)
+    match gate::resolve_tool(args[0]) {
+        Ok(program) => step(desc, cwd, &program, args),
+        Err(e) => {
+            eprintln!("FAIL: {desc} — {e}");
+            false
         }
-        Err(_) => step(desc, cwd, "cargo", args),
     }
 }
 
@@ -642,9 +649,12 @@ fn audit_step(desc: &str, cwd: &str, args: &[&str]) -> bool {
         "
 === {desc} ==="
     );
-    let program = match std::env::var("PINNED_TOOLS_DIR") {
-        Ok(dir) => format!("{dir}/cargo-audit{}", std::env::consts::EXE_SUFFIX),
-        Err(_) => "cargo".to_string(),
+    let program = match gate::resolve_tool("audit") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL: {desc} — {e}");
+            return false;
+        }
     };
     let argv: Vec<String> = args
         .iter()
@@ -678,11 +688,14 @@ fn audit_step(desc: &str, cwd: &str, args: &[&str]) -> bool {
 
 /// `cargo_tool_step` with the tool's stdout written to `out` (stderr stays on the console).
 fn cargo_tool_step_to(desc: &str, cwd: &str, args: &[&str], out: &str) -> bool {
-    let program = match std::env::var("PINNED_TOOLS_DIR") {
-        Ok(dir) => format!("{dir}/cargo-{}{}", args[0], std::env::consts::EXE_SUFFIX),
-        Err(_) => "cargo".to_string(),
-    };
     eprintln!("\n=== {desc} ===");
+    let program = match gate::resolve_tool(args[0]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL: {desc} — {e}");
+            return false;
+        }
+    };
     let file = std::path::Path::new(out)
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)

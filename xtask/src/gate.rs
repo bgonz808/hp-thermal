@@ -143,16 +143,59 @@ pub(crate) fn tools_lock_problems(text: &str) -> Vec<String> {
     out
 }
 
-/// cargo-audit takes configuration from `.cargo/audit.toml` under its working directory, and an
-/// `ignore` there silences advisories. Every invocation therefore runs in a fresh, empty
-/// directory: nothing in the checkout configures the instrument. Two forms: `audit … --file
-/// <lock>` scans a copy of the lock made in that directory; `audit bin <path>…` scans binaries,
-/// named by absolute path. The directory is created here, never reused: one that already exists
-/// (left behind, or planted) is skipped.
+/// cargo-audit takes configuration from `.cargo/audit.toml` under its working directory, else
+/// from `$CARGO_HOME/audit.toml`, and an `ignore` or `[database] url` there silences advisories
+/// or swaps the DB. Every invocation therefore runs in a fresh directory holding only an empty
+/// `.cargo/audit.toml` (`isolated_dir`): neither the checkout nor the home directory configures
+/// the instrument. Two forms: `audit … --file <lock>` scans a copy of the lock made in that
+/// directory; `audit bin <path>…` scans binaries, named by absolute path.
 pub(crate) fn audit_isolated(
     program: &str,
     args: &[String],
 ) -> Result<std::process::Output, String> {
+    audit_isolated_env(program, args, &[])
+}
+
+/// `audit_isolated` with extra environment (the canary's hostile `CARGO_HOME`).
+pub(crate) fn audit_isolated_env(
+    program: &str,
+    args: &[String],
+    env: &[(&str, &Path)],
+) -> Result<std::process::Output, String> {
+    let dir = isolated_dir()?;
+    let abs = |p: &str| {
+        std::path::absolute(p)
+            .map(|a| a.to_string_lossy().into_owned())
+            .map_err(|e| format!("{p}: {e}"))
+    };
+    let run = || -> Result<std::process::Output, String> {
+        let argv = isolated_argv(args, &dir)?;
+        // A program named by path is resolved before the working directory changes.
+        let prog = if Path::new(program).components().count() > 1 {
+            PathBuf::from(abs(program)?)
+        } else {
+            PathBuf::from(program)
+        };
+        let mut c = Command::new(&prog);
+        c.args(&argv)
+            .current_dir(&dir)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env_remove("CARGO")
+            .env_remove("RUSTC");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.output().map_err(|e| format!("cannot run {program}: {e}"))
+    };
+    let out = run();
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+/// A new directory holding only an empty `.cargo/audit.toml`, which cargo-audit reads in place
+/// of `$CARGO_HOME/audit.toml`. Created here, never reused: one that already exists (left
+/// behind, or planted) is skipped.
+fn isolated_dir() -> Result<PathBuf, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = (0..1000)
@@ -169,31 +212,14 @@ pub(crate) fn audit_isolated(
             Err(e) => Some(Err(format!("{}: {e}", d.display()))),
         })
         .unwrap_or_else(|| Err("audit: no fresh temporary directory".into()))?;
-    let abs = |p: &str| {
-        std::path::absolute(p)
-            .map(|a| a.to_string_lossy().into_owned())
-            .map_err(|e| format!("{p}: {e}"))
-    };
-    let run = || -> Result<std::process::Output, String> {
-        let argv = isolated_argv(args, &dir)?;
-        // A program named by path is resolved before the working directory changes.
-        let prog = if Path::new(program).components().count() > 1 {
-            PathBuf::from(abs(program)?)
-        } else {
-            PathBuf::from(program)
-        };
-        Command::new(&prog)
-            .args(&argv)
-            .current_dir(&dir)
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .env_remove("CARGO")
-            .env_remove("RUSTC")
-            .output()
-            .map_err(|e| format!("cannot run {program}: {e}"))
-    };
-    let out = run();
-    let _ = std::fs::remove_dir_all(&dir);
-    out
+    let cfg = dir.join(".cargo");
+    if let Err(e) =
+        std::fs::create_dir(&cfg).and_then(|()| std::fs::write(cfg.join("audit.toml"), ""))
+    {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("{}: {e}", cfg.display()));
+    }
+    Ok(dir)
 }
 
 /// `audit_isolated`'s argv for a run in `dir`: binaries by absolute path, or the lock copied in.
@@ -421,12 +447,18 @@ fn ack_quality(v: &Value) -> Result<(), String> {
     // bytes; a mal ack binds to the engine AND its verdict string. Without those fields the
     // line is not a usable sign-off and is rejected (reported, never counted).
     match s(v, &["axis"]) {
-        axis @ ("caps" | "build") => {
-            let file = if axis == "caps" {
-                "caps.toml"
-            } else {
-                "build.jsonl"
+        // `vuln-set`: one review of a recorded advisory set (cargo_crates.rs, #267).
+        axis @ ("caps" | "build" | "vuln-set") => {
+            let file = match axis {
+                "caps" => "caps.toml",
+                "build" => "build.jsonl",
+                _ => "cargo-vuln.jsonl",
             };
+            if axis == "vuln-set" && s(v, &["status"]) != "reviewed" {
+                return Err(
+                    "vuln-set ack status must be `reviewed`: it signs a recorded set".into(),
+                );
+            }
             let h = s(v, &["evidence_sha256"]);
             if h.len() != 64
                 || !h
@@ -1671,17 +1703,43 @@ fn build_verdict(
 
 // ---------- vuln-axis scanning (paired, single DB state; #241 §5) ----------
 
-/// Invoke the PINNED cargo-audit (#221: absolute path from PINNED_TOOLS_DIR, env-scrubbed;
-/// local-dev fallback `cargo audit`). Returns parsed JSON; audit exits non-zero when it
-/// has findings, so exit status is NOT an error signal — parse failure is.
+/// The program for cargo subcommand `sub`: the PINNED `cargo-<sub>` under PINNED_TOOLS_DIR
+/// (#221), run by absolute path. Unset or empty, CI refuses: a step that forgot the variable
+/// never falls back to whatever `cargo <sub>` resolves to on the runner. Locally the fallback
+/// is `cargo` (argv unchanged: cargo passes `<sub>` as argv[1]), flagged as unpinned.
+fn tool_program(sub: &str, pinned_dir: Option<&str>, ci: bool) -> Result<(String, bool), String> {
+    match pinned_dir.filter(|d| !d.is_empty()) {
+        Some(dir) => Ok((
+            format!("{dir}/cargo-{sub}{}", std::env::consts::EXE_SUFFIX),
+            false,
+        )),
+        None if ci => Err(format!(
+            "PINNED_TOOLS_DIR is unset or empty: CI runs only the digest-pinned cargo-{sub} \
+             (fetch-tools), never `cargo {sub}` from PATH"
+        )),
+        None => Ok(("cargo".into(), true)),
+    }
+}
+
+/// `tool_program` from the environment, warning when the local fallback is taken.
+pub(crate) fn resolve_tool(sub: &str) -> Result<String, String> {
+    let ci = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
+    let (prog, unpinned) =
+        tool_program(sub, std::env::var("PINNED_TOOLS_DIR").ok().as_deref(), ci)?;
+    if unpinned {
+        eprintln!(
+            "WARNING: PINNED_TOOLS_DIR is unset; running UNPINNED `cargo {sub}` from PATH. \
+             Its output is a local preview, not evidence."
+        );
+    }
+    Ok(prog)
+}
+
+/// Invoke the PINNED cargo-audit (`resolve_tool`; env-scrubbed). Returns parsed JSON; audit
+/// exits non-zero when it has findings, so exit status is NOT an error signal — parse failure is.
 pub(crate) fn run_audit(lockfile: &Path, no_fetch: bool) -> Result<Value, String> {
-    let (prog, mut args): (String, Vec<String>) = match std::env::var("PINNED_TOOLS_DIR") {
-        Ok(dir) => (
-            format!("{dir}/cargo-audit{}", std::env::consts::EXE_SUFFIX),
-            vec!["audit".into()],
-        ),
-        Err(_) => ("cargo".into(), vec!["audit".into()]),
-    };
+    let prog = resolve_tool("audit")?;
+    let mut args: Vec<String> = vec!["audit".into()];
     args.push("--json".into());
     if no_fetch {
         args.push("--no-fetch".into());
@@ -3515,6 +3573,25 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ci_never_falls_back_to_an_unpinned_tool() {
+        let exe = std::env::consts::EXE_SUFFIX;
+        for sub in ["audit", "deny", "auditable", "cyclonedx"] {
+            assert_eq!(
+                tool_program(sub, Some("D:/t"), true).unwrap(),
+                (format!("D:/t/cargo-{sub}{exe}"), false)
+            );
+            assert!(tool_program(sub, None, true).is_err(), "{sub}: unset in CI");
+            assert!(
+                tool_program(sub, Some(""), true).is_err(),
+                "{sub}: empty in CI"
+            );
+            let local = ("cargo".to_string(), true);
+            assert_eq!(tool_program(sub, None, false).unwrap(), local);
+            assert_eq!(tool_program(sub, Some(""), false).unwrap(), local);
+        }
+    }
 
     fn inst(id: &str, pkg: &str, ver: &str) -> Instance {
         Instance {
@@ -5728,6 +5805,23 @@ mod tests {
         assert_eq!(Path::new(&f[3]), d.join("Cargo.lock"));
         assert_eq!(std::fs::read(d.join("Cargo.lock")).unwrap(), b"x");
         assert!(isolated_argv(&v(&["audit", "--json"]), &d).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The empty `.cargo/audit.toml` is what keeps `$CARGO_HOME/audit.toml` out; the canary's
+    /// hostile-home run shows it on the real binary.
+    #[test]
+    fn the_isolated_directory_masks_the_home_audit_config() {
+        let d = isolated_dir().unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            std::fs::read(d.join(".cargo").join("audit.toml")).unwrap(),
+            b""
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
