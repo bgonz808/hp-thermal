@@ -1703,17 +1703,43 @@ fn build_verdict(
 
 // ---------- vuln-axis scanning (paired, single DB state; #241 §5) ----------
 
-/// Invoke the PINNED cargo-audit (#221: absolute path from PINNED_TOOLS_DIR, env-scrubbed;
-/// local-dev fallback `cargo audit`). Returns parsed JSON; audit exits non-zero when it
-/// has findings, so exit status is NOT an error signal — parse failure is.
+/// The program for cargo subcommand `sub`: the PINNED `cargo-<sub>` under PINNED_TOOLS_DIR
+/// (#221), run by absolute path. Unset or empty, CI refuses: a step that forgot the variable
+/// never falls back to whatever `cargo <sub>` resolves to on the runner. Locally the fallback
+/// is `cargo` (argv unchanged: cargo passes `<sub>` as argv[1]), flagged as unpinned.
+fn tool_program(sub: &str, pinned_dir: Option<&str>, ci: bool) -> Result<(String, bool), String> {
+    match pinned_dir.filter(|d| !d.is_empty()) {
+        Some(dir) => Ok((
+            format!("{dir}/cargo-{sub}{}", std::env::consts::EXE_SUFFIX),
+            false,
+        )),
+        None if ci => Err(format!(
+            "PINNED_TOOLS_DIR is unset or empty: CI runs only the digest-pinned cargo-{sub} \
+             (fetch-tools), never `cargo {sub}` from PATH"
+        )),
+        None => Ok(("cargo".into(), true)),
+    }
+}
+
+/// `tool_program` from the environment, warning when the local fallback is taken.
+pub(crate) fn resolve_tool(sub: &str) -> Result<String, String> {
+    let ci = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
+    let (prog, unpinned) =
+        tool_program(sub, std::env::var("PINNED_TOOLS_DIR").ok().as_deref(), ci)?;
+    if unpinned {
+        eprintln!(
+            "WARNING: PINNED_TOOLS_DIR is unset; running UNPINNED `cargo {sub}` from PATH. \
+             Its output is a local preview, not evidence."
+        );
+    }
+    Ok(prog)
+}
+
+/// Invoke the PINNED cargo-audit (`resolve_tool`; env-scrubbed). Returns parsed JSON; audit
+/// exits non-zero when it has findings, so exit status is NOT an error signal — parse failure is.
 pub(crate) fn run_audit(lockfile: &Path, no_fetch: bool) -> Result<Value, String> {
-    let (prog, mut args): (String, Vec<String>) = match std::env::var("PINNED_TOOLS_DIR") {
-        Ok(dir) => (
-            format!("{dir}/cargo-audit{}", std::env::consts::EXE_SUFFIX),
-            vec!["audit".into()],
-        ),
-        Err(_) => ("cargo".into(), vec!["audit".into()]),
-    };
+    let prog = resolve_tool("audit")?;
+    let mut args: Vec<String> = vec!["audit".into()];
     args.push("--json".into());
     if no_fetch {
         args.push("--no-fetch".into());
@@ -3547,6 +3573,25 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ci_never_falls_back_to_an_unpinned_tool() {
+        let exe = std::env::consts::EXE_SUFFIX;
+        for sub in ["audit", "deny", "auditable", "cyclonedx"] {
+            assert_eq!(
+                tool_program(sub, Some("D:/t"), true).unwrap(),
+                (format!("D:/t/cargo-{sub}{exe}"), false)
+            );
+            assert!(tool_program(sub, None, true).is_err(), "{sub}: unset in CI");
+            assert!(
+                tool_program(sub, Some(""), true).is_err(),
+                "{sub}: empty in CI"
+            );
+            let local = ("cargo".to_string(), true);
+            assert_eq!(tool_program(sub, None, false).unwrap(), local);
+            assert_eq!(tool_program(sub, Some(""), false).unwrap(), local);
+        }
+    }
 
     fn inst(id: &str, pkg: &str, ver: &str) -> Instance {
         Instance {
