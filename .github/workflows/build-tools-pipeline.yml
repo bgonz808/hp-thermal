@@ -492,6 +492,17 @@ jobs:
               mapfile -t tool_args < <(grep -vE '^[[:space:]]*(#|$)' "tools/build-args/$name")
               echo "build-args: ${tool_args[*]}"
             fi
+            # The build environment, as on the windows lane. SOURCE_DATE_EPOCH: the pinned upstream
+            # commit's time (reproducible-builds.org/docs/source-date-epoch), for any build script
+            # that embeds a date. RUSTFLAGS: tools/rustflags/<name>, the one source the windows lane,
+            # caps-measure and candidate-build read; set only when the file exists, since a set
+            # RUSTFLAGS (even empty) displaces config rustflags.
+            build_env=()
+            if [ -f "tools/rustflags/$name" ]; then
+              rf=$(grep -vE '^[[:space:]]*(#|$)' "tools/rustflags/$name" | paste -sd' ' -)
+              build_env+=("RUSTFLAGS=$rf")
+              echo "rustflags for $name (tools/rustflags/$name): $rf"
+            fi
             if [ -f "tools/locks/$name.lock" ]; then
               # FROZEN-LOCK build (#241) — see the windows job for the full rationale.
               echo "using frozen lock tools/locks/$name.lock"
@@ -514,10 +525,16 @@ jobs:
               cp "tools/locks/$name.lock" "src-$name/Cargo.lock"
               manifest=$(cd "src-$name" && cargo metadata --no-deps --locked --format-version 1                           | jq -r --arg n "$name" '.packages[] | select(.name==$n) | .manifest_path' | head -1)
               [ -n "$manifest" ] || { echo "::error::frozen-lock build: crate '$name' not found in $repo@$rev"; exit 1; }
-              "${INSTALL[@]}" --path "$(dirname "$manifest")" --locked --root ./toolroot --message-format=json-render-diagnostics "${tool_args[@]}" >"record-$name.jsonl"
+              epoch=$(git -C "src-$name" log -1 --format=%ct HEAD)
+              env SOURCE_DATE_EPOCH="$epoch" "${build_env[@]}" "${INSTALL[@]}" --path "$(dirname "$manifest")" --locked --root ./toolroot --message-format=json-render-diagnostics "${tool_args[@]}" >"record-$name.jsonl"
             else
-              "${INSTALL[@]}" "$name" --locked --git "https://github.com/$repo" --rev "$rev" --root ./toolroot --message-format=json-render-diagnostics "${tool_args[@]}" >"record-$name.jsonl"
+              # No checkout on this path: fetch just the pinned commit for its epoch.
+              rm -rf "rev-$name"; git init -q "rev-$name"
+              git -C "rev-$name" fetch -q --depth 1 "https://github.com/$repo" "$rev"
+              epoch=$(git -C "rev-$name" log -1 --format=%ct FETCH_HEAD)
+              env SOURCE_DATE_EPOCH="$epoch" "${build_env[@]}" "${INSTALL[@]}" "$name" --locked --git "https://github.com/$repo" --rev "$rev" --root ./toolroot --message-format=json-render-diagnostics "${tool_args[@]}" >"record-$name.jsonl"
             fi
+            echo "SOURCE_DATE_EPOCH for $name: $epoch"
             # Build record: cargo's JSON messages from the build above (see the windows lane).
             cargo run --locked -q --manifest-path xtask/Cargo.toml -- build-record check "record-$name.jsonl" --package "$name"
             d=$(sha256sum "./toolroot/bin/$name" | cut -d' ' -f1)
