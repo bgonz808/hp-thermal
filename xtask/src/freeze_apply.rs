@@ -222,19 +222,9 @@ pub(crate) fn lock_changes(old: &str, new: &str) -> Vec<String> {
         .collect()
 }
 
-fn apply(run_id: &str, no_commit: bool) -> Result<(), String> {
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?
-        .trim()
-        .to_string();
-    if branch == "main" || branch == "HEAD" {
-        return Err("check out a new branch first; freeze-apply never commits on main".into());
-    }
-    if !git(&["status", "--porcelain", "--", "tools/locks"])?
-        .trim()
-        .is_empty()
-    {
-        return Err("tools/locks has uncommitted changes".into());
-    }
+/// A freeze-propose run's verified proposal: the run passes `run_refusal`, its artifact's bytes
+/// match GitHub's recorded SHA-256, and every file in it is checked by `proposal_locks`.
+pub(crate) fn fetch_proposal(run_id: &str) -> Result<(Value, BTreeMap<String, String>), String> {
     let repo = gh(&[
         "repo",
         "view",
@@ -303,6 +293,23 @@ fn apply(run_id: &str, no_commit: bool) -> Result<(), String> {
             .map_err(|e| format!("tools/TOOLS.lock: {e}"))?,
     );
     let (proposals, locks) = proposal_locks(&unzip(&out.stdout)?, &pinned)?;
+    Ok((proposals, locks))
+}
+
+pub(crate) fn apply(run_id: &str, no_commit: bool) -> Result<(), String> {
+    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?
+        .trim()
+        .to_string();
+    if branch == "main" || branch == "HEAD" {
+        return Err("check out a new branch first; freeze-apply never commits on main".into());
+    }
+    if !git(&["status", "--porcelain", "--", "tools/locks"])?
+        .trim()
+        .is_empty()
+    {
+        return Err("tools/locks has uncommitted changes".into());
+    }
+    let (proposals, locks) = fetch_proposal(run_id)?;
     let mut paths = Vec::new();
     for (tool, text) in &locks {
         let p = PathBuf::from("tools/locks").join(format!("{tool}.lock"));
