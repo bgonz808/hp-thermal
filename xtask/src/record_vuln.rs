@@ -141,11 +141,18 @@ pub fn header(m: &Measured<'_>, audit: &Value) -> Result<Value, String> {
 }
 
 /// The auditor's sha256 and version, measured, refusing unless the digest is the `cargo-audit`
-/// blessed in TOOLS.lock: a record names the instrument that actually ran.
+/// blessed in TOOLS.lock: a record names the instrument that actually ran. The path must be
+/// absolute: a bare name is run from PATH, not from the file measured here.
 pub(crate) fn measure_auditor(
     auditor: &Path,
     tools_lock: &Path,
 ) -> Result<(String, String), String> {
+    if !auditor.is_absolute() {
+        return Err(format!(
+            "REFUSED — auditor {} is not an absolute path: the file measured must be the file run",
+            auditor.display()
+        ));
+    }
     let bytes = std::fs::read(auditor).map_err(|e| format!("{}: {e}", auditor.display()))?;
     let scanner_digest = crate::sha256::sha256_hex(&bytes);
     let pins = std::fs::read_to_string(tools_lock)
@@ -323,6 +330,15 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_auditor_is_refused_before_it_is_read() {
+        let lock = Path::new("does-not-exist.lock");
+        for p in ["cargo-audit.exe", "cargo-audit", "./cargo-audit.exe", ""] {
+            let e = measure_auditor(Path::new(p), lock).unwrap_err();
+            assert!(e.contains("not an absolute path"), "{p:?}: {e}");
+        }
+    }
 
     #[test]
     fn header_is_built_from_measured_facts_and_refuses_a_db_less_report() {

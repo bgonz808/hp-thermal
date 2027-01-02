@@ -1642,9 +1642,14 @@ fn execute(o: &Opts) -> Result<i32, String> {
 
     let auditor = match &o.auditor {
         Some(a) => a.clone(),
-        None => PathBuf::from(std::env::var_os("PINNED_TOOLS_DIR").ok_or(
-            "no --auditor and no PINNED_TOOLS_DIR: the scan runs only the blessed cargo-audit",
-        )?)
+        None => PathBuf::from(
+            std::env::var_os("PINNED_TOOLS_DIR")
+                .filter(|d| !d.is_empty())
+                .ok_or(
+                    "no --auditor and PINNED_TOOLS_DIR is unset or empty: the scan runs only \
+                     the blessed cargo-audit",
+                )?,
+        )
         .join(format!("cargo-audit{}", std::env::consts::EXE_SUFFIX)),
     };
     let (auditor_digest, auditor_version) =
