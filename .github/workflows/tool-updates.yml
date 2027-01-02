@@ -65,35 +65,62 @@ jobs:
             # checks until a maintainer review caught it). Tags API returns newest-first;
             # --paginate because monorepo tag volume pushes a tool's tags past one page
             # (rustsec's cargo-audit/* tags sit beyond the first 50).
-            latest_tag=$(gh api "repos/$repo/tags?per_page=100" --paginate --jq '.[].name' 2>/dev/null \
-                          | grep -E "$(tag_filter "$name")" | head -1 || true)
+            # Pre-release tags (-rc/-alpha/-beta/-pre) are not releases to adopt.
+            tags=$(gh api "repos/$repo/tags?per_page=100" --paginate --jq '.[].name' 2>/dev/null \
+                     | grep -E "$(tag_filter "$name")" | grep -vE -- '-(rc|alpha|beta|pre)([.0-9]|$)' || true)
+            latest_tag=$(head -1 <<<"$tags")
             if [ -z "$latest_tag" ]; then
               rows+="| $name | \`${rev:0:12}\` | ⚠️ could not resolve latest — check manually | | |\n"
               continue
             fi
-            latest_meta=$(gh api "repos/$repo/commits/$latest_tag" --jq '[.sha, .commit.committer.date] | @tsv' 2>/dev/null || echo "")
-            latest_sha=${latest_meta%%$'\t'*}; latest_date=${latest_meta#*$'\t'}
-            if [ -n "$latest_sha" ] && [ "$latest_sha" != "$rev" ]; then
-              behind=$((behind+1))
-              if latest_s=$(date -u -d "$latest_date" +%s 2>/dev/null); then
-                lag_days=$(( (now_s - latest_s) / 86400 ))
-                lag="lag ${lag_days}d"
-                if [ -n "$lag_fail" ] && [ "$lag_days" -ge "$lag_fail" ]; then
-                  echo "::error::$name: ${lag_days}d behind $latest_tag — at or past the ${lag_fail}d cadence fail bound"
-                  overdue=$((overdue+1)); lag="**lag ${lag_days}d — past ${lag_fail}d fail bound**"
-                elif [ "$lag_days" -ge "$lag_warn" ]; then
-                  echo "::warning::$name: ${lag_days}d behind $latest_tag — at or past the ${lag_warn}d cadence warn bound"
-                  lag="lag ${lag_days}d — past ${lag_warn}d warn bound"
-                fi
-              else
-                # An unparseable date is not "no lag": count it as overdue so it cannot hide.
-                echo "::error::$name: cannot parse commit date '$latest_date' for $latest_tag (counted as overdue)"
-                overdue=$((overdue+1)); lag="**date unreadable**"
-              fi
-              rows+="| $name | \`${rev:0:12}\` | **$latest_tag** | \`${latest_sha:0:12}\` | $lag |\n"
-            else
-              rows+="| $name | \`${rev:0:12}\` | up to date ($latest_tag) | | |\n"
+            # Lag runs from the OLDEST release the pin lacks. Measured from the newest, every
+            # upstream release reset the clock, so a tool that ships monthly never reached a bound
+            # however far behind it fell (cargo-vet read 16d while v0.10.4 had sat unadopted for
+            # 41d). Walk newest-first (the tags API orders by version: v0.10.x before 0.9.x, -rc after
+            # its release) to the first tag the pin contains; the tags passed on the way are the
+            # unadopted ones. A tag the pin neither contains nor precedes (diverged) counts
+            # as unadopted. A pin the walk cannot place, or a compare that fails, is overdue: an
+            # unreadable answer is not "up to date".
+            oldest=""; placed=""; failed=""; n=0
+            while read -r t; do
+              n=$((n+1)); [ "$n" -le 50 ] || break
+              st=$(gh api "repos/$repo/compare/$t...$rev" --jq .status 2>/dev/null </dev/null || echo "")
+              case "$st" in
+                identical|ahead) placed=$t; break ;;
+                behind|diverged) oldest=$t ;;
+                *) failed=$t; break ;;
+              esac
+            done <<<"$tags"
+            if [ -n "$failed" ] || [ -z "$placed" ]; then
+              why=${failed:+"cannot compare the pin with $failed"}
+              why=${why:-"the pin is not at or after any of the newest 50 releases"}
+              echo "::error::$name: $why (counted as overdue)"
+              behind=$((behind+1)); overdue=$((overdue+1))
+              rows+="| $name | \`${rev:0:12}\` | **$latest_tag** | | **$why** |\n"
+              continue
             fi
+            if [ -z "$oldest" ]; then
+              rows+="| $name | \`${rev:0:12}\` | up to date ($latest_tag) | | |\n"
+              continue
+            fi
+            behind=$((behind+1))
+            oldest_date=$(gh api "repos/$repo/commits/$oldest" --jq .commit.committer.date 2>/dev/null </dev/null || echo "")
+            if oldest_s=$(date -u -d "$oldest_date" +%s 2>/dev/null) && [ -n "$oldest_date" ]; then
+              lag_days=$(( (now_s - oldest_s) / 86400 ))
+              lag="lag ${lag_days}d"
+              if [ -n "$lag_fail" ] && [ "$lag_days" -ge "$lag_fail" ]; then
+                echo "::error::$name: ${lag_days}d behind since $oldest (latest $latest_tag) — at or past the ${lag_fail}d cadence fail bound"
+                overdue=$((overdue+1)); lag="**lag ${lag_days}d — past ${lag_fail}d fail bound**"
+              elif [ "$lag_days" -ge "$lag_warn" ]; then
+                echo "::warning::$name: ${lag_days}d behind since $oldest (latest $latest_tag) — at or past the ${lag_warn}d cadence warn bound"
+                lag="lag ${lag_days}d — past ${lag_warn}d warn bound"
+              fi
+            else
+              # An unparseable date is not "no lag": count it as overdue so it cannot hide.
+              echo "::error::$name: cannot parse commit date '$oldest_date' for $oldest (counted as overdue)"
+              overdue=$((overdue+1)); lag="**date unreadable**"
+            fi
+            rows+="| $name | \`${rev:0:12}\` | **$latest_tag** | $oldest | $lag |\n"
           done < <(grep -vE '^\s*#|^\s*$' tools/TOOLS.lock | sed 's/[[:space:]]*#.*$//')
 
           {
@@ -120,8 +147,8 @@ jobs:
           set -euo pipefail
           title="Tool update check: $BEHIND prebuilt tool(s) behind upstream"
           body=$(printf '%s\n\n%s\n\n%s\n' \
-            "The scheduled tool-update check found newer upstream releases than the pins in \`tools/TOOLS.lock\`. Lag is days since the newest unadopted release's commit; cadence bounds (\`supply-chain/policy/cadence.json\`): warn ${LAG_WARN}d, fail ${LAG_FAIL}d." \
-            "| tool | pinned rev | latest release | latest commit | lag |
+            "The scheduled tool-update check found newer upstream releases than the pins in \`tools/TOOLS.lock\`. Lag is days since the oldest unadopted release's commit; cadence bounds (\`supply-chain/policy/cadence.json\`): warn ${LAG_WARN}d, fail ${LAG_FAIL}d." \
+            "| tool | pinned rev | latest release | oldest unadopted | lag |
           |---|---|---|---|---|
           ${ROWS}" \
             "To adopt one: bump its \`rev\` in \`tools/TOOLS.lock\`, run **build-tools.yml**, then commit the printed digest (see \`tools/README.md\`). Detection is automated; the bump + rebuild stay a reviewed change.")
